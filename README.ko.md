@@ -36,7 +36,7 @@ https://kairose-master.github.io/engram-ontology/ns#
 
 접두어는 `eng:` 입니다.
 
-이 네임스페이스 IRI는 이 저장소의 GitHub Pages 주소로 예정된 값입니다. w3id.org 같은 **영구 식별자로 등록되지 않았고**, 네임스페이스 문서도 아직 게시하지 않았습니다. 용어의 안정적인 이름으로만 보고, 실제로 열어 볼 수 있는 URL로 보지 마십시오.
+이 네임스페이스 IRI는 이 저장소의 GitHub Pages 주소이며, 용어마다 앵커가 있는 [네임스페이스 문서](https://kairose-master.github.io/engram-ontology/ns/)가 게시되어 있습니다(Turtle: [ns.ttl](https://kairose-master.github.io/engram-ontology/ns.ttl)). w3id.org 같은 **영구 식별자로 등록되지 않았으므로** 1.0 전에 주소가 바뀔 수 있습니다.
 
 ## 파일
 

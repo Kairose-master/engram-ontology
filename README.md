@@ -36,7 +36,7 @@ https://kairose-master.github.io/engram-ontology/ns#
 
 Prefix: `eng:`.
 
-The namespace IRI is the planned GitHub Pages URL of this repository. It is **not** a registered persistent identifier (for example at w3id.org), and the namespace document is not published yet. Treat it as a stable name for the terms, not as a dereferenceable URL.
+The namespace IRI is the GitHub Pages URL of this repository, where the [namespace document](https://kairose-master.github.io/engram-ontology/ns/) is published with one anchor per term (Turtle: [ns.ttl](https://kairose-master.github.io/engram-ontology/ns.ttl)). It is **not** a registered persistent identifier (for example at w3id.org), so the host may change before 1.0.
 
 ## Files
 

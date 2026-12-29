@@ -17,7 +17,7 @@ eng: a owl:Ontology ;
     dcterms:creator "Jinwoo Jang" ;
     dcterms:license <https://creativecommons.org/licenses/by/4.0/> ;
     owl:versionInfo "0.1.0" ;
-    rdfs:comment "Namespace note: the namespace IRI is the planned GitHub Pages URL of this repository. It is not a registered persistent identifier, and the namespace document is not published yet."@en .
+    rdfs:comment "Namespace note: the namespace IRI is the planned GitHub Pages URL of this repository. It is not a registered persistent identifier. The namespace document is published there by GitHub Pages, with one anchor per term."@en .
 
 #################################################################
 # Classes: events and engrams
