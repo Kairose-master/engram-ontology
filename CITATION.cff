@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use the Engram Ontology, please cite it as below."
+title: "Engram Ontology: a vocabulary for LLM agent memory"
+type: dataset
+authors:
+  - family-names: "Jang"
+    given-names: "Jinwoo"
+    alias: "Kairose-master"
+version: 0.1.0
+date-released: 2026-12-29
+license:
+  - CC-BY-4.0
+  - Apache-2.0
+repository-code: "https://github.com/Kairose-master/engram-ontology"
+abstract: "An open vocabulary for LLM agent memory built on PROV-O and SKOS, covering immutable raw events, engrams, consolidation and reconsolidation, memory strength, versioned concept schemes, concept split and merge mappings, retrieval-triggered lazy migration, feedback with trust levels, signed receipts, and evaluation-gated promotion."
+keywords:
+  - agent memory
+  - ontology
+  - PROV-O
+  - SKOS
+  - SHACL
+  - knowledge graph
+  - LLM agents

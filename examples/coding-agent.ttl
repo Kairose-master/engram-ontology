@@ -1,0 +1,81 @@
+@prefix :      <https://kairose-master.github.io/engram-ontology/examples/coding#> .
+@prefix eng:   <https://kairose-master.github.io/engram-ontology/ns#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:   <http://www.w3.org/2001/XMLSchema#> .
+@prefix prov:  <http://www.w3.org/ns/prov#> .
+@prefix skos:  <http://www.w3.org/2004/02/skos/core#> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+
+# SYNTHETIC EXAMPLE. A generic coding agent. Shows a merge of two concepts into
+# a gist concept, a gist engram with member engrams, and an archived engram.
+
+:team a eng:Tenant ; rdfs:label "Example engineering team (synthetic)" .
+
+:scheme-a a eng:ConceptSchemeVersion ; skos:prefLabel "Coding concepts A"@en ; owl:versionInfo "A" .
+:scheme-b a eng:ConceptSchemeVersion ; skos:prefLabel "Coding concepts B"@en ; owl:versionInfo "B" ;
+    prov:wasRevisionOf :scheme-a ; eng:fromProposal :proposal-merge-tests .
+
+:unit-test-naming a eng:Concept ; skos:prefLabel "unit test naming"@en ; skos:inScheme :scheme-a .
+:test-fixture a eng:Concept ; skos:prefLabel "test fixture setup"@en ; skos:inScheme :scheme-a .
+:test-style a eng:Concept ; skos:prefLabel "test style"@en ; skos:inScheme :scheme-b .
+
+:proposal-merge-tests a eng:ConceptChangeProposal ;
+    eng:proposalKind eng:merge ; eng:proposalStatus eng:approved ;
+    eng:proposesSource :unit-test-naming, :test-fixture ;
+    eng:proposesTarget :test-style .
+
+:map-naming a eng:ConceptMapping ;
+    eng:mappingSource :unit-test-naming ; eng:sourceSchemeVersion :scheme-a ;
+    eng:mappingTarget :test-style ; eng:targetSchemeVersion :scheme-b ;
+    eng:mappingKind eng:mergedInto ; eng:skosMappingRelation skos:broadMatch ;
+    eng:fromProposal :proposal-merge-tests ; prov:wasAttributedTo :team .
+:map-fixture a eng:ConceptMapping ;
+    eng:mappingSource :test-fixture ; eng:sourceSchemeVersion :scheme-a ;
+    eng:mappingTarget :test-style ; eng:targetSchemeVersion :scheme-b ;
+    eng:mappingKind eng:mergedInto ; eng:skosMappingRelation skos:broadMatch ;
+    eng:fromProposal :proposal-merge-tests ; prov:wasAttributedTo :team .
+
+:unit-test-naming skos:broadMatch :test-style .
+:test-fixture skos:broadMatch :test-style .
+
+:ev-c1 a eng:RawEvent ; eng:immutable true ; eng:tenant :team ;
+    eng:activityType "review_comment" ; eng:summary "Reviewer asked to rename tests to describe behaviour." ;
+    prov:generatedAtTime "2026-04-01T10:00:00Z"^^xsd:dateTime .
+:ev-c2 a eng:RawEvent ; eng:immutable true ; eng:tenant :team ;
+    eng:activityType "review_comment" ; eng:summary "Reviewer asked to move repeated setup into a fixture." ;
+    prov:generatedAtTime "2026-04-02T10:00:00Z"^^xsd:dateTime .
+
+:engram-naming a eng:Engram ; eng:tenant :team ; eng:strength 0.5 ; eng:status eng:active ;
+    eng:content "Name tests after the behaviour they check." ; prov:wasDerivedFrom :ev-c1 ;
+    eng:promotedBy :gate-naming .
+:engram-fixture a eng:Engram ; eng:tenant :team ; eng:strength 0.45 ; eng:status eng:active ;
+    eng:content "Move repeated setup into a fixture." ; prov:wasDerivedFrom :ev-c2 ;
+    eng:promotedBy :gate-fixture .
+:eval-naming a eng:Evaluation ; eng:evaluationOf :engram-naming ; eng:evaluationPassed true .
+:eval-fixture a eng:Evaluation ; eng:evaluationOf :engram-fixture ; eng:evaluationPassed true .
+:gate-naming a eng:EvalGate ; eng:gateSubject :engram-naming ; eng:usedEvaluation :eval-naming ; eng:gateDecision eng:promoted .
+:gate-fixture a eng:EvalGate ; eng:gateSubject :engram-fixture ; eng:usedEvaluation :eval-fixture ; eng:gateDecision eng:promoted .
+
+:gist-test-style a eng:GistEngram ; eng:tenant :team ; eng:strength 0.4 ; eng:status eng:candidate ;
+    eng:content "Keep tests readable: behaviour-based names and shared fixtures." ;
+    prov:wasDerivedFrom :ev-c1, :ev-c2 ;
+    eng:hasMemberEngram :engram-naming, :engram-fixture .
+
+:binding-naming-a a eng:ConceptBinding ; eng:bindingOf :engram-naming ;
+    eng:boundConcept :unit-test-naming ; eng:inSchemeVersion :scheme-a .
+:binding-naming-b a eng:ConceptBinding ; eng:bindingOf :engram-naming ;
+    eng:boundConcept :test-style ; eng:inSchemeVersion :scheme-b ; eng:supersedes :binding-naming-a .
+
+:migration-naming a eng:LazyMigration ;
+    eng:migrationTrigger eng:triggerScheduled ;
+    eng:migratedBinding :binding-naming-a ;
+    eng:resultingBinding :binding-naming-b ;
+    eng:usedMapping :map-naming ;
+    eng:migrationOutcome eng:migrated .
+
+# An engram that was contradicted and later archived; it is kept with its history.
+:engram-old-style a eng:Engram ; eng:tenant :team ; eng:strength 0.08 ; eng:status eng:archived ;
+    eng:content "Prefix every test name with the module name." ; prov:wasDerivedFrom :ev-c1 .
+
+:feedback-review a eng:Feedback ; eng:tenant :team ; eng:feedbackAbout :engram-old-style ;
+    eng:feedbackVerdict eng:contradict ; eng:trustLevel eng:reviewedData ; eng:applied true .

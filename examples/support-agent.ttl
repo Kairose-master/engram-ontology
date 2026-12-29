@@ -1,0 +1,275 @@
+@prefix :      <https://kairose-master.github.io/engram-ontology/examples/support#> .
+@prefix eng:   <https://kairose-master.github.io/engram-ontology/ns#> .
+@prefix rdf:   <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:   <http://www.w3.org/2001/XMLSchema#> .
+@prefix prov:  <http://www.w3.org/ns/prov#> .
+@prefix skos:  <http://www.w3.org/2004/02/skos/core#> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+
+# SYNTHETIC EXAMPLE. All tenants, events, engrams and feedback below are invented
+# to illustrate the vocabulary for a generic customer-support agent.
+
+:operator a eng:Tenant ; rdfs:label "Example support operator (synthetic)" .
+:clientA  a eng:Tenant ; rdfs:label "Example client company A (synthetic)" .
+:memoryService a prov:SoftwareAgent ; rdfs:label "Example memory service (synthetic)" .
+
+#################################################################
+# 1. Concept scheme versions
+#################################################################
+
+:scheme-v1 a eng:ConceptSchemeVersion ;
+    skos:prefLabel "Support concepts v1"@en ;
+    owl:versionInfo "v1" ;
+    eng:schemeStatus "superseded" .
+
+:scheme-v2 a eng:ConceptSchemeVersion ;
+    skos:prefLabel "Support concepts v2"@en ;
+    owl:versionInfo "v2" ;
+    eng:schemeStatus "current" ;
+    prov:wasRevisionOf :scheme-v1 ;
+    eng:fromProposal :proposal-split-refund .
+
+:refund a eng:Concept ; skos:prefLabel "refund request"@en ; skos:inScheme :scheme-v1 .
+:delivery a eng:Concept ; skos:prefLabel "delivery question"@en ; skos:inScheme :scheme-v1 .
+:unclassified-v1 a eng:UnclassifiedConcept ; skos:prefLabel "unclassified"@en ; skos:inScheme :scheme-v1 .
+
+:refund-damaged a eng:Concept ; skos:prefLabel "refund for damaged item"@en ; skos:inScheme :scheme-v2 ;
+    skos:broadMatch :refund .
+:refund-late a eng:Concept ; skos:prefLabel "refund for late delivery"@en ; skos:inScheme :scheme-v2 ;
+    skos:broadMatch :refund .
+:delivery-v2 a eng:Concept ; skos:prefLabel "delivery question"@en ; skos:inScheme :scheme-v2 ;
+    skos:exactMatch :delivery .
+:unclassified-v2 a eng:UnclassifiedConcept ; skos:prefLabel "unclassified"@en ; skos:inScheme :scheme-v2 .
+
+#################################################################
+# 2. Capture-time labeling (schema-on-write), including unclassified
+#################################################################
+
+:ev-001 a eng:RawEvent ;
+    eng:immutable true ; eng:tenant :operator ;
+    eng:activityType "ticket_resolved" ;
+    eng:summary "Customer asked for a refund because the item arrived broken; refund issued." ;
+    prov:generatedAtTime "2026-03-02T09:15:00Z"^^xsd:dateTime ;
+    eng:salience 1.0 .
+
+:ev-002 a eng:RawEvent ;
+    eng:immutable true ; eng:tenant :operator ;
+    eng:activityType "ticket_resolved" ;
+    eng:summary "Customer asked for a refund because the parcel arrived two weeks late." ;
+    prov:generatedAtTime "2026-03-03T14:40:00Z"^^xsd:dateTime .
+
+:ev-003 a eng:RawEvent ;
+    eng:immutable true ; eng:tenant :operator ;
+    eng:activityType "ticket_resolved" ;
+    eng:summary "Customer asked where the parcel is; tracking link sent." ;
+    prov:generatedAtTime "2026-03-03T16:05:00Z"^^xsd:dateTime .
+
+:ev-004 a eng:RawEvent ;
+    eng:immutable true ; eng:tenant :operator ;
+    eng:activityType "customer_message" ;
+    eng:summary "Customer asked whether gift wrapping is available." ;
+    prov:generatedAtTime "2026-03-04T10:00:00Z"^^xsd:dateTime .
+
+:label-001 a eng:EventLabel ; eng:labelOf :ev-001 ; eng:labeledWith :refund ;
+    eng:inSchemeVersion :scheme-v1 ; eng:facet "topic" ; eng:labeler "capture_rule" ; eng:confidence 1.0 ;
+    prov:wasGeneratedBy :capture-001 .
+:label-002 a eng:EventLabel ; eng:labelOf :ev-002 ; eng:labeledWith :refund ;
+    eng:inSchemeVersion :scheme-v1 ; eng:facet "topic" ; eng:labeler "capture_rule" ; eng:confidence 1.0 ;
+    prov:wasGeneratedBy :capture-002 .
+:label-003 a eng:EventLabel ; eng:labelOf :ev-003 ; eng:labeledWith :delivery ;
+    eng:inSchemeVersion :scheme-v1 ; eng:facet "topic" ; eng:labeler "capture_rule" ; eng:confidence 1.0 ;
+    prov:wasGeneratedBy :capture-003 .
+:label-004 a eng:EventLabel ; eng:labelOf :ev-004 ; eng:labeledWith :unclassified-v1 ;
+    eng:inSchemeVersion :scheme-v1 ; eng:facet "topic" ; eng:labeler "capture_rule" ; eng:confidence 1.0 ;
+    prov:wasGeneratedBy :capture-004 .
+
+:capture-001 a eng:CaptureLabeling ; prov:used :ev-001 ; prov:generated :label-001 .
+:capture-002 a eng:CaptureLabeling ; prov:used :ev-002 ; prov:generated :label-002 .
+:capture-003 a eng:CaptureLabeling ; prov:used :ev-003 ; prov:generated :label-003 .
+:capture-004 a eng:CaptureLabeling ; prov:used :ev-004 ; prov:generated :label-004 .
+
+# An unclassified event later supports a concept candidate, which waits for approval.
+:candidate-gift-wrap a eng:ConceptCandidate ;
+    skos:prefLabel "gift wrapping question"@en ;
+    prov:wasDerivedFrom :ev-004 ;
+    eng:proposalStatus eng:proposed .
+
+#################################################################
+# 3. Engrams derived from raw events, and evaluation-gated promotion
+#################################################################
+
+:engram-refund-policy a eng:Engram ;
+    eng:tenant :operator ;
+    eng:triggerContext "customer asks for a refund" ;
+    eng:content "Check the order record before promising a refund, and state the reason category." ;
+    eng:strength 0.62 ;
+    eng:status eng:active ;
+    eng:lastRetrieved "2026-03-20T11:00:00Z"^^xsd:dateTime ;
+    prov:wasDerivedFrom :ev-001, :ev-002 ;
+    eng:hasEvidence :ev-001, :ev-002 ;
+    eng:promotedBy :gate-refund-policy ;
+    prov:wasGeneratedBy :consolidation-nightly .
+
+:eval-refund-policy a eng:Evaluation ;
+    eng:evaluationOf :engram-refund-policy ;
+    eng:metric "share of refund replies needing human correction" ;
+    eng:evaluationPassed true ;
+    prov:generatedAtTime "2026-03-06T03:00:00Z"^^xsd:dateTime .
+
+:gate-refund-policy a eng:EvalGate ;
+    eng:gateSubject :engram-refund-policy ;
+    eng:usedEvaluation :eval-refund-policy ;
+    eng:gateDecision eng:promoted ;
+    eng:promotionPath eng:normalPath .
+
+:consolidation-nightly a eng:Consolidation ;
+    prov:startedAtTime "2026-03-06T03:00:00Z"^^xsd:dateTime ;
+    prov:used :ev-001, :ev-002 .
+
+# A candidate that has not passed a gate stays a candidate.
+:engram-gift-wrap a eng:Engram ;
+    eng:tenant :operator ;
+    eng:triggerContext "customer asks about gift wrapping" ;
+    eng:content "Say whether gift wrapping is offered for the ordered item." ;
+    eng:strength 0.3 ;
+    eng:status eng:candidate ;
+    prov:wasDerivedFrom :ev-004 .
+
+#################################################################
+# 4. Split with mappings (v1 -> v2)
+#################################################################
+
+:proposal-split-refund a eng:ConceptChangeProposal ;
+    eng:proposalKind eng:split ;
+    eng:proposalStatus eng:approved ;
+    eng:proposesSource :refund ;
+    eng:proposesTarget :refund-damaged, :refund-late ;
+    prov:wasDerivedFrom :ev-001, :ev-002 .
+
+:map-refund-damaged a eng:ConceptMapping ;
+    eng:mappingSource :refund ; eng:sourceSchemeVersion :scheme-v1 ;
+    eng:mappingTarget :refund-damaged ; eng:targetSchemeVersion :scheme-v2 ;
+    eng:mappingKind eng:splitInto ;
+    eng:skosMappingRelation skos:narrowMatch ;
+    eng:fromProposal :proposal-split-refund ;
+    prov:wasAttributedTo :operator .
+
+:map-refund-late a eng:ConceptMapping ;
+    eng:mappingSource :refund ; eng:sourceSchemeVersion :scheme-v1 ;
+    eng:mappingTarget :refund-late ; eng:targetSchemeVersion :scheme-v2 ;
+    eng:mappingKind eng:splitInto ;
+    eng:skosMappingRelation skos:narrowMatch ;
+    eng:fromProposal :proposal-split-refund ;
+    prov:wasAttributedTo :operator .
+
+:map-delivery a eng:ConceptMapping ;
+    eng:mappingSource :delivery ; eng:sourceSchemeVersion :scheme-v1 ;
+    eng:mappingTarget :delivery-v2 ; eng:targetSchemeVersion :scheme-v2 ;
+    eng:mappingKind eng:same ;
+    eng:skosMappingRelation skos:exactMatch ;
+    prov:wasAttributedTo :operator .
+
+:refund skos:narrowMatch :refund-damaged, :refund-late .
+:delivery skos:exactMatch :delivery-v2 .
+
+#################################################################
+# 5. Lazy migration on retrieval
+#################################################################
+
+# The engram was bound to "refund request" under v1.
+:binding-refund-v1 a eng:ConceptBinding ;
+    eng:bindingOf :engram-refund-policy ;
+    eng:boundConcept :refund ;
+    eng:inSchemeVersion :scheme-v1 .
+
+# Later it is retrieved. Its concept belongs to an older scheme version,
+# so the retrieval triggers a lazy migration.
+:retrieval-2026-03-20 a eng:Retrieval ;
+    prov:startedAtTime "2026-03-20T11:00:00Z"^^xsd:dateTime ;
+    eng:retrievedEngram :engram-refund-policy .
+
+# The split is one-to-many and this engram covers both reasons, so the
+# migration is ambiguous and is sent for review; the old binding is kept.
+:migration-refund a eng:LazyMigration ;
+    eng:migrationTrigger eng:triggerRetrieval ;
+    eng:triggeredBy :retrieval-2026-03-20 ;
+    eng:migratedBinding :binding-refund-v1 ;
+    eng:usedMapping :map-refund-damaged, :map-refund-late ;
+    eng:migrationOutcome eng:review ;
+    prov:startedAtTime "2026-03-20T11:00:01Z"^^xsd:dateTime .
+
+# A second engram bound to "delivery question" migrates cleanly through the
+# same-concept mapping.
+:engram-delivery a eng:Engram ;
+    eng:tenant :operator ;
+    eng:triggerContext "customer asks where a parcel is" ;
+    eng:content "Send the tracking link and the latest carrier status." ;
+    eng:strength 0.55 ;
+    eng:status eng:active ;
+    eng:promotedBy :gate-delivery ;
+    prov:wasDerivedFrom :ev-003 .
+
+:eval-delivery a eng:Evaluation ; eng:evaluationOf :engram-delivery ; eng:evaluationPassed true .
+:gate-delivery a eng:EvalGate ; eng:gateSubject :engram-delivery ;
+    eng:usedEvaluation :eval-delivery ; eng:gateDecision eng:promoted ; eng:promotionPath eng:fastPath .
+
+:binding-delivery-v1 a eng:ConceptBinding ;
+    eng:bindingOf :engram-delivery ; eng:boundConcept :delivery ; eng:inSchemeVersion :scheme-v1 .
+:binding-delivery-v2 a eng:ConceptBinding ;
+    eng:bindingOf :engram-delivery ; eng:boundConcept :delivery-v2 ; eng:inSchemeVersion :scheme-v2 ;
+    eng:supersedes :binding-delivery-v1 .
+
+:retrieval-delivery a eng:Retrieval ;
+    prov:startedAtTime "2026-03-21T08:30:00Z"^^xsd:dateTime ;
+    eng:retrievedEngram :engram-delivery .
+
+:migration-delivery a eng:LazyMigration ;
+    eng:migrationTrigger eng:triggerRetrieval ;
+    eng:triggeredBy :retrieval-delivery ;
+    eng:migratedBinding :binding-delivery-v1 ;
+    eng:resultingBinding :binding-delivery-v2 ;
+    eng:usedMapping :map-delivery ;
+    eng:migrationOutcome eng:unchanged ;
+    prov:startedAtTime "2026-03-21T08:30:01Z"^^xsd:dateTime .
+
+:check-delivery a eng:DerivationCheck ;
+    eng:checkedSubject :binding-delivery-v2 ;
+    eng:driftDetected false ;
+    prov:wasInformedBy :migration-delivery .
+
+# Retrieval opens a reconsolidation window; a later refinement rewrites the
+# engram and keeps the previous content as a version.
+:recon-delivery a eng:Reconsolidation ;
+    eng:reconsolidatedEngram :engram-delivery ;
+    eng:triggeredBy :retrieval-delivery ;
+    eng:reconsolidationWindowEnd "2026-03-21T14:30:00Z"^^xsd:dateTime ;
+    prov:generated :engram-delivery-v0 .
+
+:engram-delivery-v0 a eng:EngramVersion ;
+    eng:versionOf :engram-delivery ;
+    eng:content "Send the tracking link." ;
+    prov:generatedAtTime "2026-03-21T09:10:00Z"^^xsd:dateTime .
+
+#################################################################
+# 6. Feedback from a client, with a signed receipt
+#################################################################
+
+:feedback-client-1 a eng:Feedback ;
+    eng:tenant :clientA ;
+    eng:feedbackAbout :engram-refund-policy ;
+    eng:feedbackVerdict eng:refine ;
+    eng:feedbackNote "Please mention the return shipping label in refund replies." ;
+    eng:trustLevel eng:untrustedData ;
+    eng:applied false ;
+    prov:wasAttributedTo :clientA ;
+    prov:generatedAtTime "2026-03-22T13:00:00Z"^^xsd:dateTime .
+
+:receipt-client-1 a eng:Receipt ;
+    eng:receiptFor :feedback-client-1 ;
+    eng:requestDigest "sha256:0000000000000000000000000000000000000000000000000000000000000000" ;
+    eng:signatureAlgorithm "Ed25519" ;
+    eng:signatureValue "SYNTHETIC-PLACEHOLDER-NOT-A-SIGNATURE" ;
+    eng:receiptOutcome "accepted" ;
+    prov:wasAttributedTo :memoryService ;
+    prov:generatedAtTime "2026-03-22T13:00:01Z"^^xsd:dateTime .
