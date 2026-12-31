@@ -7,3 +7,7 @@ build/
 dist/
 *.db
 _site/
+
+# engine runtime files
+engine/keys/
+engine/*.db

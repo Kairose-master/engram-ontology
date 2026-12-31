@@ -229,3 +229,7 @@ See [CITATION.cff](CITATION.cff). Author: Jinwoo Jang (장진우), GitHub [Kairo
 ## Status
 
 Version 0.1.0, an initial draft. Terms may change before 1.0.
+
+## Engine
+
+A reference implementation (SQLite store, consolidation, concept drift handling, stdio MCP server) lives in [`engine/`](engine/). Licensed under Apache-2.0.
