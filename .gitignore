@@ -11,3 +11,5 @@ _site/
 # engine runtime files
 engine/keys/
 engine/*.db
+
+adapters/trustgraph/out/

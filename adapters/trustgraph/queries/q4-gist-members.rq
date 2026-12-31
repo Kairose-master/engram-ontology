@@ -1,0 +1,8 @@
+PREFIX eng: <https://kairose-master.github.io/engram-ontology/ns#>
+# Which gist memories summarise which member memories, and from which raw events?
+SELECT ?gist ?gistStatus ?member ?event ?activityType WHERE {
+  ?gist a eng:GistEngram ; eng:hasMemberEngram ?member .
+  OPTIONAL { ?gist eng:status ?gistStatus }
+  OPTIONAL { ?member prov:wasDerivedFrom ?event . ?event eng:activityType ?activityType }
+}
+ORDER BY ?gist ?member
