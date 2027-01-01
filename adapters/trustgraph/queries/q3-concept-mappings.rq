@@ -1,0 +1,14 @@
+PREFIX eng:  <https://kairose-master.github.io/engram-ontology/ns#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+# How did concepts move between concept scheme versions (merge, split, rename)?
+SELECT ?mapping ?kind ?source ?sourceLabel ?target ?targetLabel ?fromScheme ?toScheme WHERE {
+  ?mapping a eng:ConceptMapping ;
+      eng:mappingKind ?kind ;
+      eng:mappingSource ?source ;
+      eng:mappingTarget ?target .
+  OPTIONAL { ?source skos:prefLabel ?sourceLabel }
+  OPTIONAL { ?target skos:prefLabel ?targetLabel }
+  OPTIONAL { ?mapping eng:sourceSchemeVersion ?fromScheme }
+  OPTIONAL { ?mapping eng:targetSchemeVersion ?toScheme }
+}
+ORDER BY ?kind ?source

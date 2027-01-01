@@ -1,0 +1,14 @@
+PREFIX eng:  <https://kairose-master.github.io/engram-ontology/ns#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+# Which memories were reconsolidated, and from what?
+SELECT ?reconsolidation ?engram ?content ?triggeredBy ?previousVersion ?previousContent WHERE {
+  ?reconsolidation a eng:Reconsolidation ;
+      eng:reconsolidatedEngram ?engram .
+  OPTIONAL { ?engram eng:content ?content }
+  OPTIONAL { ?reconsolidation eng:triggeredBy ?triggeredBy }
+  OPTIONAL {
+    ?reconsolidation prov:generated ?previousVersion .
+    ?previousVersion a eng:EngramVersion ; eng:content ?previousContent .
+  }
+}
+ORDER BY ?engram

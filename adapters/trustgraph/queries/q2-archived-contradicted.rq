@@ -1,0 +1,8 @@
+PREFIX eng: <https://kairose-master.github.io/engram-ontology/ns#>
+# Which archived memories were contradicted by feedback, and how strong are they now?
+SELECT ?engram ?content ?strength ?feedback ?trustLevel WHERE {
+  ?engram a eng:Engram ; eng:status eng:archived ; eng:content ?content ; eng:strength ?strength .
+  ?feedback a eng:Feedback ; eng:feedbackAbout ?engram ; eng:feedbackVerdict eng:contradict .
+  OPTIONAL { ?feedback eng:trustLevel ?trustLevel }
+}
+ORDER BY ?engram
