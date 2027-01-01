@@ -12,6 +12,9 @@
 import datetime, json, math, re, sys
 from collections import defaultdict, Counter
 
+from tenant_guard import (PROMOTE_MIN_STRENGTH, TenantBoundaryError, TenantConn, promote_engram, reject_foreign_concept,
+                          require_engram, require_event, resolve_tenant)
+
 KST = datetime.timezone(datetime.timedelta(hours=9))
 
 # ---- 파라미터 (설계 초기값) ----
@@ -113,31 +116,34 @@ def trace(con, concept, version, target_version):
 
 
 # ---------------------------------------------------------------- 연결 초기화
-def seed_bindings(con, now_fn):
-    """ontology_edges의 engram→concept 'prevents' 관계를 engram_concepts로 옮긴다 (없는 것만)."""
+def seed_bindings(con, now_fn, tenant=None):
+    """ontology_edges의 engram→concept 'prevents' 관계를 engram_concepts로 옮긴다 (없는 것만).
+    간선과 엔그램의 테넌트가 같은 것만 옮긴다. tenant=None은 운영자 전체 배치용이다."""
     n = 0
     v = "v1"
-    for src, dst in con.execute("SELECT src, dst FROM ontology_edges WHERE rel='prevents' AND src LIKE 'engram:%'").fetchall():
-        eid = src.split(":", 1)[1]
-        row = con.execute("SELECT tenant_id FROM engrams WHERE engram_id=?", (eid,)).fetchone()
-        if not row:
-            continue
-        if con.execute("SELECT 1 FROM engram_concepts WHERE engram_id=? AND concept_id=? AND relation='prevents'", (eid, dst)).fetchone():
+    for eid, dst, owner in con.execute("""SELECT g.engram_id, x.dst, g.tenant_id FROM ontology_edges x
+            JOIN engrams g ON x.src='engram:' || g.engram_id AND g.tenant_id=x.tenant_id
+            WHERE x.rel='prevents'""" + (" AND g.tenant_id=?" if tenant else ""), ((tenant,) if tenant else ())).fetchall():
+        if con.execute("SELECT 1 FROM engram_concepts WHERE engram_id=? AND tenant_id=? AND concept_id=? AND relation='prevents'", (eid, owner, dst)).fetchone():
             continue
         con.execute("""INSERT INTO engram_concepts(engram_id, tenant_id, concept_id, ontology_version, relation, source, ts)
-                       VALUES (?,?,?,?,?,?,?)""", (eid, row[0], dst, v, "prevents", "ontology_edge", now_fn()))
+                       VALUES (?,?,?,?,?,?,?)""", (eid, owner, dst, v, "prevents", "ontology_edge", now_fn()))
         n += 1
     return n
 
 
-def current_bindings(con, engram_id):
-    return con.execute("SELECT * FROM current_engram_concepts WHERE engram_id=?", (engram_id,)).fetchall()
+def current_bindings(con, engram_id, *, tenant_id=None):
+    tenant = resolve_tenant(con, tenant_id)
+    require_engram(con, engram_id, tenant_id=tenant)
+    return con.execute("SELECT * FROM current_engram_concepts WHERE engram_id=? AND tenant_id=?", (engram_id, tenant)).fetchall()
 
 
 # ---------------------------------------------------------------- 왜곡 검사
-def evidence_events(con, engram_id):
+def evidence_events(con, engram_id, *, tenant_id=None):
+    tenant = resolve_tenant(con, tenant_id)
+    require_engram(con, engram_id, tenant_id=tenant)
     return con.execute("""SELECT e.event_id, e.summary, e.activity FROM engram_evidence ee JOIN events e USING(event_id)
-                          WHERE ee.engram_id=? AND ee.relation IN ('supports','derived_from')""", (engram_id,)).fetchall()
+                          WHERE ee.engram_id=? AND e.tenant_id=? AND ee.relation IN ('supports','derived_from')""", (engram_id, tenant)).fetchall()
 
 
 def _bigrams(s):
@@ -153,8 +159,9 @@ def bigram_overlap(a, b):
     return len(ga & _bigrams(b)) / len(ga)
 
 
-def ensure_baseline(con, engram_id, now_fn):
+def ensure_baseline(con, engram_id, now_fn, *, tenant_id=None):
     """처음 보는 엔그램의 현재 규칙을 기준 규칙으로 한 번만 기록한다 (이후 재작성 대조용)."""
+    cur = require_engram(con, engram_id, tenant_id=tenant_id)
     con.execute("""CREATE TABLE IF NOT EXISTS engram_rule_baseline (
         engram_id TEXT PRIMARY KEY REFERENCES engrams(engram_id),
         rule_content TEXT NOT NULL,
@@ -162,21 +169,16 @@ def ensure_baseline(con, engram_id, now_fn):
     row = con.execute("SELECT rule_content FROM engram_rule_baseline WHERE engram_id=?", (engram_id,)).fetchone()
     if row:
         return row[0]
-    cur = con.execute("SELECT rule_content FROM engrams WHERE engram_id=?", (engram_id,)).fetchone()
-    if not cur:
-        return None
-    con.execute("INSERT INTO engram_rule_baseline(engram_id, rule_content, captured_at) VALUES (?,?,?)", (engram_id, cur[0], now_fn()))
-    return cur[0]
+    con.execute("INSERT INTO engram_rule_baseline(engram_id, rule_content, captured_at) VALUES (?,?,?)", (engram_id, cur["rule_content"], now_fn()))
+    return cur["rule_content"]
 
 
-def rederive_from_raw(con, engram_id):
+def rederive_from_raw(con, engram_id, *, tenant_id=None):
     """원본 사건(활동, 요약)에서 현재 버전의 활동 개념을 다시 도출한다. 저장된 라벨이 아니라 원본 사건을 다시 읽는다."""
     import bio_ext
     cur = current_version(con)
     out = set()
-    rows = con.execute("""SELECT e.activity FROM engram_evidence ee JOIN events e USING(event_id)
-                          WHERE ee.engram_id=? AND ee.relation IN ('supports','derived_from')""", (engram_id,)).fetchall()
-    for (activity,) in rows:
+    for activity in [e["activity"] for e in evidence_events(con, engram_id, tenant_id=tenant_id)]:
         c = bio_ext.ACTIVITY_CONCEPT.get(activity)
         if not c:
             continue
@@ -185,14 +187,15 @@ def rederive_from_raw(con, engram_id):
     return out
 
 
-def check_migration(con, engram_id, new_concepts, now_fn, action="migrate", old_concept=None, old_version=None):
+def check_migration(con, engram_id, new_concepts, now_fn, action="migrate", old_concept=None, old_version=None, *, tenant_id=None):
     """이전 결과를 원본 사건에서 다시 도출한 개념과 대조한다.
     1) 새 개념이 현재 온톨로지에 있고 폐기되지 않았는가
     2) 새 개념이 옛 개념에서 기록된 매핑을 따라 도달하는 개념인가 (매핑 무결성)
     3) 활동 개념(cls:*)이면, 근거 사건의 원본 활동에서 다시 도출해 현재 버전으로 옮긴 개념 집합에 새 개념이 있는가
     결함 유형(dt:*)은 사건 활동과 층이 달라 3)을 적용하지 않고 1)·2)와 규칙 기준선으로 본다.
     근거가 없으면 판단 보류(drift=0)."""
-    ev = evidence_events(con, engram_id)
+    tenant = resolve_tenant(con, tenant_id)
+    ev = evidence_events(con, engram_id, tenant_id=tenant)
     ids = [e[0] for e in ev]
     problems, notes = [], []
     for nc in new_concepts:
@@ -208,7 +211,7 @@ def check_migration(con, engram_id, new_concepts, now_fn, action="migrate", old_
                 problems.append(f"{nc}: {old_concept}@{old_version}의 매핑으로 도달하지 않음")
     expected = set()
     if any(nc.startswith("cls:") for nc in new_concepts):
-        expected = rederive_from_raw(con, engram_id)
+        expected = rederive_from_raw(con, engram_id, tenant_id=tenant)
         if expected:
             for nc in new_concepts:
                 if nc.startswith("cls:") and nc not in expected:
@@ -216,8 +219,8 @@ def check_migration(con, engram_id, new_concepts, now_fn, action="migrate", old_
         else:
             notes.append("원본 사건에서 활동 개념을 다시 도출할 수 없음: 내용 대조 보류")
     else:
-        base = ensure_baseline(con, engram_id, now_fn)
-        rule = con.execute("SELECT rule_content FROM engrams WHERE engram_id=?", (engram_id,)).fetchone()
+        base = ensure_baseline(con, engram_id, now_fn, tenant_id=tenant)
+        rule = con.execute("SELECT rule_content FROM engrams WHERE engram_id=? AND tenant_id=?", (engram_id, tenant)).fetchone()
         if base is not None and rule and rule[0] != base:
             ov = bigram_overlap(base, rule[0])
             if ov is not None and ov < DRIFT_REWRITE_MIN:
@@ -232,16 +235,17 @@ def check_migration(con, engram_id, new_concepts, now_fn, action="migrate", old_
     return cur_id, drift
 
 
-def check_rewrite(con, engram_id, new_rule, now_fn, action="rewrite", reference=None):
+def check_rewrite(con, engram_id, new_rule, now_fn, action="rewrite", reference=None, *, tenant_id=None):
     """재작성된 규칙을 기준 규칙과 원본 근거 사건에 대조한다.
     기준 규칙과 같으면 재작성이 아니므로 표류 아님.
     달라졌으면 기준 규칙과의 글자 2-gram 겹침, 그리고 원본 근거 사건(요약·꼬리표)과의 겹침을 본다.
     둘 다 낮으면 원본에서 다시 도출되지 않는 내용으로 보고 표류로 표시하고 검토 대기열에 넣는다.
     요지(merge)는 reference에 구성원 규칙과 구성원 근거 사건을 넘긴다."""
-    ev = evidence_events(con, engram_id)
+    tenant = resolve_tenant(con, tenant_id)
+    ev = evidence_events(con, engram_id, tenant_id=tenant)
     ids = [e[0] for e in ev]
     raw = " ".join((e[1] or "") for e in ev)
-    base = reference if reference is not None else ensure_baseline(con, engram_id, now_fn)
+    base = reference if reference is not None else ensure_baseline(con, engram_id, now_fn, tenant_id=tenant)
     if base is None:
         score, drift, detail = None, 0, "기준 규칙 없음: 판단 보류"
     elif new_rule == base:
@@ -257,11 +261,10 @@ def check_rewrite(con, engram_id, new_rule, now_fn, action="rewrite", reference=
                       (now_fn(), "engram", engram_id, action, json.dumps(ids, ensure_ascii=False),
                        (base or "")[:500], new_rule[:500], score, drift, detail)).lastrowid
     if drift:
-        t = con.execute("SELECT tenant_id FROM engrams WHERE engram_id=?", (engram_id,)).fetchone()
-        if not con.execute("SELECT 1 FROM review_queue WHERE status='open' AND kind='drift' AND target_id=? AND detail LIKE ?",
-                           (engram_id, f"%{detail}%")).fetchone():
+        if not con.execute("SELECT 1 FROM review_queue WHERE status='open' AND kind='drift' AND target_id=? AND tenant_id=? AND detail LIKE ?",
+                           (engram_id, tenant, f"%{detail}%")).fetchone():
             con.execute("""INSERT INTO review_queue(tenant_id, kind, target_kind, target_id, detail, created_at) VALUES (?,?,?,?,?,?)""",
-                        (t[0] if t else None, "drift", "engram", engram_id, f"check {cid}: {detail}", now_fn()))
+                        (tenant, "drift", "engram", engram_id, f"check {cid}: {detail}", now_fn()))
     return cid, drift, score
 
 
@@ -278,17 +281,18 @@ def queue_review(con, tenant, kind, target_kind, target_id, concept, detail, now
     con.execute("""INSERT INTO review_queue(tenant_id, kind, target_kind, target_id, concept_id, proposal_id, detail, created_at) VALUES (?,?,?,?,?,?,?,?)""",
                 (tenant, kind, target_kind, target_id, concept, proposal, detail, now_fn()))
 
-def migrate_engram(con, engram_id, trigger, now_fn, window=None):
+def migrate_engram(con, engram_id, trigger, now_fn, window=None, *, tenant_id=None):
     """엔그램의 현재 개념 연결 중 옛 버전인 것을 현재 버전으로 옮긴다. 분할 등으로 대상이 하나로 정해지지 않으면 검토 대기열."""
+    tenant = resolve_tenant(con, tenant_id)
     cur = current_version(con)
     out = []
-    for b in current_bindings(con, engram_id):
+    for b in current_bindings(con, engram_id, tenant_id=tenant):
         if b["ontology_version"] == cur:
             continue
         targets, mids, kind, split, deprecated = trace(con, b["concept_id"], b["ontology_version"], cur)
         targets = sorted(set(targets))
         if split and len(targets) > 1:
-            chosen = resolve_split_for_engram(con, engram_id, targets)
+            chosen = resolve_split_for_engram(con, engram_id, targets, tenant_id=tenant)
             if chosen is None:
                 queue_review(con, b["tenant_id"], "split_ambiguous", "engram", engram_id, b["concept_id"],
                              f"{b['concept_id']} → {targets}: 근거로 하위 개념을 하나로 정할 수 없음", now_fn)
@@ -304,7 +308,7 @@ def migrate_engram(con, engram_id, trigger, now_fn, window=None):
             out.append({"engram": engram_id, "old": b["concept_id"], "outcome": "review", "reason": "deprecated"})
             continue
         new_c = targets[0]
-        chk, drift = check_migration(con, engram_id, [new_c], now_fn, old_concept=b["concept_id"], old_version=b["ontology_version"])
+        chk, drift = check_migration(con, engram_id, [new_c], now_fn, old_concept=b["concept_id"], old_version=b["ontology_version"], tenant_id=tenant)
         outcome = "unchanged" if new_c == b["concept_id"] else "migrated"
         nb = con.execute("""INSERT INTO engram_concepts(engram_id, tenant_id, concept_id, ontology_version, relation, source, supersedes, migration_id, ts, note)
                             VALUES (?,?,?,?,?,?,?,?,?,?)""",
@@ -320,17 +324,17 @@ def migrate_engram(con, engram_id, trigger, now_fn, window=None):
             queue_review(con, b["tenant_id"], "drift", "engram", engram_id, new_c, f"derivation check {chk}", now_fn)
         out.append({"engram": engram_id, "old": f"{b['concept_id']}@{b['ontology_version']}", "new": f"{new_c}@{cur}", "outcome": outcome, "drift": drift})
     # 모든 연결이 현재 버전이면 엔그램의 버전 표시 갱신
-    left = [b for b in current_bindings(con, engram_id) if b["ontology_version"] != cur]
+    left = [b for b in current_bindings(con, engram_id, tenant_id=tenant) if b["ontology_version"] != cur]
     if not left:
-        con.execute("UPDATE engrams SET ontology_version=? WHERE engram_id=?", (cur, engram_id))
+        con.execute("UPDATE engrams SET ontology_version=? WHERE engram_id=? AND tenant_id=?", (cur, engram_id, tenant))
     return out
 
 
-def resolve_split_for_engram(con, engram_id, targets):
+def resolve_split_for_engram(con, engram_id, targets, *, tenant_id=None):
     """분할된 개념의 하위 개념 중 하나를 엔그램 내용과 근거 사건으로 고른다. 차이가 작으면 None(모호)."""
-    e = con.execute("SELECT trigger_context, rule_content FROM engrams WHERE engram_id=?", (engram_id,)).fetchone()
-    text = tf(toks((e[0] or "") + " " + (e[1] or "")))
-    for ev in evidence_events(con, engram_id):
+    e = require_engram(con, engram_id, tenant_id=tenant_id)
+    text = tf(toks((e["trigger_context"] or "") + " " + (e["rule_content"] or "")))
+    for ev in evidence_events(con, engram_id, tenant_id=tenant_id):
         for k, v in tf(toks(ev[1])).items():
             text[k] = text.get(k, 0) + v
     scored = []
@@ -352,10 +356,12 @@ def resolve_split_for_engram(con, engram_id, targets):
     return scored[0][1]
 
 
-def migrate_event_label(con, event_id, trigger, now_fn):
+def migrate_event_label(con, event_id, trigger, now_fn, *, tenant_id=None):
+    tenant = resolve_tenant(con, tenant_id)
+    require_event(con, event_id, tenant_id=tenant)
     cur = current_version(con)
     out = []
-    rows = con.execute("SELECT * FROM current_event_labels WHERE event_id=?", (event_id,)).fetchall()
+    rows = con.execute("SELECT * FROM current_event_labels WHERE event_id=? AND tenant_id=?", (event_id, tenant)).fetchall()
     for l in rows:
         if l["ontology_version"] == cur or l["concept_id"] == "unclassified":
             if l["concept_id"] == "unclassified" and l["ontology_version"] != cur:
@@ -397,20 +403,21 @@ def migrate_event_label(con, event_id, trigger, now_fn):
 
 def cmd_retrieve(a, connect, now_fn, log, rank_fn):
     """인출: top-k 엔그램을 돌려주고, 인출 기록과 재공고화 창을 남긴 뒤, 옛 버전 개념을 현재 버전으로 지연 이전한다."""
-    con = connect(a.db)
-    seed_bindings(con, now_fn)
+    con = TenantConn(connect(a.db), a.tenant)
+    own = con.tenant_id
+    seed_bindings(con, now_fn, own)
     t = a.at or now_fn()
     res = rank_fn(con, a)
     report = {"retrieved": [], "migrations": []}
     for score, r in res:
         eid = r["engram_id"]
         report["retrieved"].append({"engram": eid, "score": round(score, 3), "version_before": r["ontology_version"]})
-        if not a.dry_run:
+        if not a.dry_run and r["tenant_id"] == own:   # 공유 테넌트의 엔그램은 읽기만 한다
             con.execute("INSERT INTO engram_uses(engram_id, tenant_id, ts, kind, ref) VALUES (?,?,?,?,?)", (eid, r["tenant_id"], t, "retrieved", (a.task or "")[:200]))
-            con.execute("UPDATE engrams SET labile_until=? WHERE engram_id=?", (window_until(t), eid))
+            con.execute("UPDATE engrams SET labile_until=? WHERE engram_id=? AND tenant_id=?", (window_until(t), eid, own))
             report["migrations"] += migrate_engram(con, eid, "retrieval", now_fn, window_until(t))
             # 근거 사건의 라벨도 현재 버전으로
-            for ev in evidence_events(con, eid):
+            for ev in evidence_events(con, eid, tenant_id=own):
                 report["migrations"] += migrate_event_label(con, ev[0], "retrieval", now_fn)
     if not a.dry_run:
         log(con, a.tenant, None, "retrieve", f"k={len(res)} migrations={len(report['migrations'])}")
@@ -421,22 +428,24 @@ def cmd_retrieve(a, connect, now_fn, log, rank_fn):
 def cmd_migrate_cold(a, connect, now_fn, log):
     """cron: 아직 현재 버전으로 옮겨지지 않은 엔그램·사건 라벨을 이전한다. 기본은 마지막 인출 이후 --cold-days 이상 지난 것만."""
     con = connect(a.db)
-    seed_bindings(con, now_fn)
+    seed_bindings(con, now_fn, a.tenant)
     cur = current_version(con)
     ref = parse_iso(a.at) if a.at else datetime.datetime.now(KST)
     report = {"current_version": cur, "engrams": [], "events": [], "skipped_recent": []}
     tf_ = " AND tenant_id=?" if a.tenant else ""
     tp = (a.tenant,) if a.tenant else ()
-    for r in con.execute("SELECT engram_id, last_reactivated FROM engrams WHERE status IN ('active','candidate','suppressed')" + tf_, tp).fetchall():
-        old = [b for b in current_bindings(con, r[0]) if b["ontology_version"] != cur]
+    for r in con.execute("SELECT engram_id, last_reactivated, tenant_id FROM engrams WHERE status IN ('active','candidate','suppressed')" + tf_, tp).fetchall():
+        old = [b for b in current_bindings(con, r[0], tenant_id=r[2]) if b["ontology_version"] != cur]
         if not old:
             continue
         lu = parse_iso(r[1]) if r[1] else None
         if not a.include_recent and lu and (ref - lu).total_seconds() / 86400 < a.cold_days:
             report["skipped_recent"].append(r[0]); continue
-        report["engrams"] += migrate_engram(con, r[0], "cron", now_fn)
-    for (eid,) in con.execute("SELECT DISTINCT event_id FROM current_event_labels WHERE ontology_version<>?" + tf_, (cur, *tp)).fetchall():
-        report["events"] += migrate_event_label(con, eid, "cron", now_fn)
+        report["engrams"] += migrate_engram(con, r[0], "cron", now_fn, tenant_id=r[2])
+    for eid, owner in con.execute("""SELECT DISTINCT e.event_id, e.tenant_id FROM current_event_labels l
+            JOIN events e ON e.event_id=l.event_id AND e.tenant_id=l.tenant_id WHERE l.ontology_version<>?""" +
+            (" AND e.tenant_id=?" if a.tenant else ""), (cur, *tp)).fetchall():
+        report["events"] += migrate_event_label(con, eid, "cron", now_fn, tenant_id=owner)
     log(con, a.tenant, None, "migrate-cold", f"engrams={len(report['engrams'])} events={len(report['events'])} dry={a.dry_run}")
     if a.dry_run:
         con.rollback()
@@ -447,22 +456,25 @@ def cmd_migrate_cold(a, connect, now_fn, log):
 
 def cmd_migrate_revert(a, connect, now_fn, log):
     """이전 기록 하나를 되돌린다: 이전 후 행을 이전 전 개념·버전으로 되돌리는 새 행을 추가한다."""
-    con = connect(a.db)
-    m = con.execute("SELECT * FROM migration_log WHERE migration_log_id=?", (a.log_id,)).fetchone()
-    if m is None or m["outcome"] not in ("migrated", "unchanged"):
+    con = TenantConn(connect(a.db), a.tenant)
+    m = con.execute("SELECT * FROM migration_log WHERE migration_log_id=? AND tenant_id=?", (a.log_id, con.tenant_id)).fetchone()
+    if m is None:
+        raise TenantBoundaryError(f"migration_log {a.log_id} not found in tenant {con.tenant_id}")
+    if m["outcome"] not in ("migrated", "unchanged"):
         sys.exit("되돌릴 수 있는 이전 기록이 아님")
     if m["reverted_by"]:
         sys.exit("이미 되돌림")
     if m["target_kind"] == "engram":
-        cur_rows = [b for b in current_bindings(con, m["target_id"]) if b["binding_id"] == m["new_binding_id"]]
+        cur_rows = [b for b in current_bindings(con, m["target_id"], tenant_id=con.tenant_id) if b["binding_id"] == m["new_binding_id"]]
         if not cur_rows:
             sys.exit("이후 다른 이전이 있어 바로 되돌릴 수 없음 (최신 이전부터 되돌려야 함)")
         nb = con.execute("""INSERT INTO engram_concepts(engram_id, tenant_id, concept_id, ontology_version, relation, source, supersedes, ts, note)
                             VALUES (?,?,?,?,?,?,?,?,?)""", (m["target_id"], m["tenant_id"], m["old_concept"], m["old_version"], m["relation"] or "prevents",
                                                            "revert", m["new_binding_id"], now_fn(), f"revert of migration_log {a.log_id}")).lastrowid
-        con.execute("UPDATE engrams SET ontology_version=? WHERE engram_id=?", (m["old_version"], m["target_id"]))
+        con.execute("UPDATE engrams SET ontology_version=? WHERE engram_id=? AND tenant_id=?", (m["old_version"], m["target_id"], con.tenant_id))
     else:
-        cur_rows = con.execute("SELECT * FROM current_event_labels WHERE label_id=?", (m["new_binding_id"],)).fetchall()
+        require_event(con, m["target_id"])
+        cur_rows = con.execute("SELECT * FROM current_event_labels WHERE label_id=? AND tenant_id=?", (m["new_binding_id"], con.tenant_id)).fetchall()
         if not cur_rows:
             sys.exit("이후 다른 재라벨링이 있어 바로 되돌릴 수 없음")
         l = cur_rows[0]
@@ -474,21 +486,26 @@ def cmd_migrate_revert(a, connect, now_fn, log):
                       (now_fn(), "revert", m["tenant_id"], m["target_kind"], m["target_id"], m["relation"], m["new_concept"], m["new_version"],
                        m["old_concept"], m["old_version"], "revert", "migrated", m["new_binding_id"], nb,
                        json.dumps({"reverts": a.log_id}))).lastrowid
-    con.execute("UPDATE migration_log SET reverted_by=? WHERE migration_log_id=?", (rid, a.log_id))
+    con.execute("UPDATE migration_log SET reverted_by=? WHERE migration_log_id=? AND tenant_id=?", (rid, a.log_id, con.tenant_id))
     log(con, m["tenant_id"], None, "migrate-revert", f"{a.log_id} -> {rid}")
     con.commit()
     print("reverted", a.log_id, "with", rid)
 
 
 # ---------------------------------------------------------------- 분할 (패턴 분리)
-def concept_events(con, concept):
-    cur = current_version(con)
-    rows = con.execute("SELECT event_id FROM current_event_labels WHERE concept_id=?", (concept,)).fetchall()
-    out = []
-    for (eid,) in rows:
-        e = con.execute("SELECT summary, activity FROM events WHERE event_id=?", (eid,)).fetchone()
-        out.append((eid, (e[0] or "") + " " + (e[1] or "")))
-    return out
+def concept_events(con, concept, *, tenant_id=None):
+    tenant = resolve_tenant(con, tenant_id)
+    rows = con.execute("""SELECT e.event_id, e.summary, e.activity FROM current_event_labels l JOIN events e ON e.event_id=l.event_id
+                          WHERE l.concept_id=? AND l.tenant_id=? AND e.tenant_id=?""", (concept, tenant, tenant)).fetchall()
+    return [(r[0], (r[1] or "") + " " + (r[2] or "")) for r in rows]
+
+
+def concept_engrams(con, concept, *, tenant_id=None):
+    """개념에 연결된 이 테넌트의 엔그램 행."""
+    tenant = resolve_tenant(con, tenant_id)
+    return con.execute("""SELECT * FROM engrams WHERE tenant_id=? AND engram_id IN
+                          (SELECT engram_id FROM current_engram_concepts WHERE concept_id=? AND tenant_id=?) ORDER BY engram_id""",
+                       (tenant, concept, tenant)).fetchall()
 
 
 def two_means(vecs, iters=20):
@@ -522,22 +539,26 @@ def two_means(vecs, iters=20):
     return assign, cent
 
 
-def conflicting_outcomes(con, concept):
+def conflicting_outcomes(con, concept, *, tenant_id=None):
     """개념에 연결된 엔그램들의 피드백 결과가 확인과 반박으로 갈리는지."""
+    tenant = resolve_tenant(con, tenant_id)
     res = {"confirm": 0, "contradict": 0}
-    for (eid,) in con.execute("SELECT DISTINCT engram_id FROM current_engram_concepts WHERE concept_id=?", (concept,)).fetchall():
-        for v, n in con.execute("SELECT verdict, COUNT(*) FROM feedback WHERE engram_id=? GROUP BY verdict", (eid,)).fetchall():
+    for e in concept_engrams(con, concept, tenant_id=tenant):
+        for v, n in con.execute("SELECT verdict, COUNT(*) FROM feedback WHERE engram_id=? AND tenant_id=? GROUP BY verdict", (e["engram_id"], tenant)).fetchall():
             if v in res:
                 res[v] += n
     return res
 
 
 def cmd_split(a, connect, now_fn, log):
-    con = connect(a.db)
+    con = TenantConn(connect(a.db), a.tenant)
     if a.action == "propose":
-        seed_bindings(con, now_fn)
+        seed_bindings(con, now_fn, con.tenant_id)
+        if a.concept:
+            reject_foreign_concept(con, a.concept)
         concepts = [a.concept] if a.concept else sorted({r[0] for r in con.execute(
-            "SELECT concept_id FROM current_event_labels WHERE concept_id<>'unclassified'").fetchall()})
+            """SELECT l.concept_id FROM current_event_labels l JOIN ontology_nodes n ON n.node_id=l.concept_id AND n.tenant_id=l.tenant_id
+               WHERE l.concept_id<>'unclassified' AND l.tenant_id=?""", (con.tenant_id,)).fetchall()})
         proposals = []
         for c in concepts:
             evs = concept_events(con, c)
@@ -564,9 +585,9 @@ def cmd_split(a, connect, now_fn, log):
                 ev_assign[k] = targets[assign[k]]["id"] if (s_own - s_other) >= SPLIT_MARGIN else None
             # 엔그램 배정: 연결된 엔그램을 내용 유사도로
             en_assign = {}
-            for (eid,) in con.execute("SELECT DISTINCT engram_id FROM current_engram_concepts WHERE concept_id=?", (c,)).fetchall():
-                e = con.execute("SELECT trigger_context, rule_content FROM engrams WHERE engram_id=?", (eid,)).fetchone()
-                v = tf(toks((e[0] or "") + " " + (e[1] or "")))
+            for e in concept_engrams(con, c):
+                eid = e["engram_id"]
+                v = tf(toks((e["trigger_context"] or "") + " " + (e["rule_content"] or "")))
                 s0, s1 = cosine(v, cent.get(0, {})), cosine(v, cent.get(1, {}))
                 en_assign[eid] = targets[0 if s0 >= s1 else 1]["id"] if abs(s0 - s1) >= SPLIT_MARGIN else None
             pid = f"split-{c.replace(':', '_')}-{datetime.datetime.now(KST).strftime('%Y%m%d%H%M%S%f')}"
@@ -586,13 +607,14 @@ def cmd_split(a, connect, now_fn, log):
 
 
 def decide(con, a, kind, now_fn, log):
-    p = con.execute("SELECT * FROM ontology_change_proposals WHERE proposal_id=? AND kind=?", (a.proposal, kind)).fetchone()
+    tenant = resolve_tenant(con, a.tenant)
+    p = con.execute("SELECT * FROM ontology_change_proposals WHERE proposal_id=? AND kind=? AND tenant_id=?", (a.proposal, kind, tenant)).fetchone()
     if p is None:
-        sys.exit("no such proposal")
+        raise TenantBoundaryError(f"{kind} proposal {a.proposal} not found in tenant {tenant}")
     if p["status"] != "proposed":
         sys.exit(f"proposal already {p['status']}")
     if a.action == "reject":
-        con.execute("UPDATE ontology_change_proposals SET status='rejected', decided_at=? WHERE proposal_id=?", (now_fn(), a.proposal))
+        con.execute("UPDATE ontology_change_proposals SET status='rejected', decided_at=? WHERE proposal_id=? AND tenant_id=?", (now_fn(), a.proposal, tenant))
         con.commit(); print("rejected", a.proposal); return
     src = json.loads(p["source_concepts"]); targets = json.loads(p["target_concepts"])
     assign = json.loads(p["assignments_json"] or "{}")
@@ -600,6 +622,13 @@ def decide(con, a, kind, now_fn, log):
         override = json.load(open(a.assign, encoding="utf-8"))
         for k in ("events", "engrams"):
             assign.setdefault(k, {}).update(override.get(k, {}))
+    # 제안·수동 지정이 가리키는 모든 개념·사건·엔그램이 이 테넌트 소유인지 먼저 확인한다.
+    for c in src + [t["id"] for t in targets]:
+        reject_foreign_concept(con, c, tenant_id=tenant)
+    for eid in assign.get("events", {}):
+        require_event(con, eid, tenant_id=tenant)
+    for eid in assign.get("engrams", {}):
+        require_engram(con, eid, tenant_id=tenant)
     prev = current_version(con)
     new_v = a.version or f"v{len(version_order(con)) + 1}"
     con.execute("INSERT OR IGNORE INTO ontology_versions(version, created_at, note, status) VALUES (?,?,?,?)", (new_v, now_fn(), f"{kind} {a.proposal}", "current"))
@@ -617,9 +646,9 @@ def decide(con, a, kind, now_fn, log):
                         (t["id"], p["tenant_id"], "Class", t["label"], json.dumps({"keywords": t.get("keywords", []), "split_from": c}, ensure_ascii=False), new_v))
             con.execute("INSERT OR IGNORE INTO ontology_migrations(from_version, to_version, old_concept, new_concept, mapping) VALUES (?,?,?,?,?)",
                         (prev, new_v, c, t["id"], "split_into"))
-        con.execute("UPDATE ontology_nodes SET deprecated_in=? WHERE node_id=?", (new_v, c))
+        con.execute("UPDATE ontology_nodes SET deprecated_in=? WHERE node_id=? AND tenant_id=?", (new_v, c, tenant))
         for eid, tgt in assign.get("events", {}).items():
-            l = con.execute("SELECT * FROM current_event_labels WHERE event_id=? AND facet='activity'", (eid,)).fetchone()
+            l = con.execute("SELECT * FROM current_event_labels WHERE event_id=? AND tenant_id=? AND facet='activity'", (eid, tenant)).fetchone()
             if tgt is None or l is None:
                 con.execute("""INSERT INTO review_queue(tenant_id, kind, target_kind, target_id, concept_id, proposal_id, detail, created_at) VALUES (?,?,?,?,?,?,?,?)""",
                             (p["tenant_id"], "split_ambiguous", "event", eid, c, a.proposal, "분할 경계: 하위 개념을 추정하지 않고 검토 대기", now_fn()))
@@ -628,7 +657,7 @@ def decide(con, a, kind, now_fn, log):
                            VALUES (?,?,?,?,?,?,?,?,?,?)""", (eid, l["tenant_id"], tgt, new_v, "activity", "human", l["confidence"], l["label_id"], now_fn(), a.proposal))
             report["reassigned_events"] += 1
         for eid, tgt in assign.get("engrams", {}).items():
-            bs = [b for b in current_bindings(con, eid) if b["concept_id"] == c]
+            bs = [b for b in current_bindings(con, eid, tenant_id=tenant) if b["concept_id"] == c]
             if tgt is None or not bs:
                 con.execute("""INSERT INTO review_queue(tenant_id, kind, target_kind, target_id, concept_id, proposal_id, detail, created_at) VALUES (?,?,?,?,?,?,?,?)""",
                             (p["tenant_id"], "split_ambiguous", "engram", eid, c, a.proposal, "분할 경계: 하위 개념을 추정하지 않고 검토 대기", now_fn()))
@@ -636,7 +665,7 @@ def decide(con, a, kind, now_fn, log):
             for b in bs:
                 con.execute("""INSERT INTO engram_concepts(engram_id, tenant_id, concept_id, ontology_version, relation, source, supersedes, ts, note)
                                VALUES (?,?,?,?,?,?,?,?,?)""", (eid, b["tenant_id"], tgt, new_v, b["relation"], "split", b["binding_id"], now_fn(), a.proposal))
-            con.execute("UPDATE engrams SET ontology_version=? WHERE engram_id=?", (new_v, eid))
+            con.execute("UPDATE engrams SET ontology_version=? WHERE engram_id=? AND tenant_id=?", (new_v, eid, tenant))
             report["reassigned_engrams"] += 1
     else:  # merge
         t = targets[0]
@@ -645,55 +674,60 @@ def decide(con, a, kind, now_fn, log):
         for c in src:
             con.execute("INSERT OR IGNORE INTO ontology_migrations(from_version, to_version, old_concept, new_concept, mapping) VALUES (?,?,?,?,?)",
                         (prev, new_v, c, t["id"], "merged_into"))
-            con.execute("UPDATE ontology_nodes SET deprecated_in=? WHERE node_id=?", (new_v, c))
+            con.execute("UPDATE ontology_nodes SET deprecated_in=? WHERE node_id=? AND tenant_id=?", (new_v, c, tenant))
         for c in src:
-            for l in con.execute("SELECT * FROM current_event_labels WHERE concept_id=?", (c,)).fetchall():
+            for l in con.execute("SELECT * FROM current_event_labels WHERE concept_id=? AND tenant_id=?", (c, tenant)).fetchall():
                 con.execute("""INSERT INTO event_labels(event_id, tenant_id, concept_id, ontology_version, facet, labeler, confidence, supersedes, ts, note)
                                VALUES (?,?,?,?,?,?,?,?,?,?)""", (l["event_id"], l["tenant_id"], t["id"], new_v, l["facet"], "human", l["confidence"], l["label_id"], now_fn(), a.proposal))
                 report["reassigned_events"] += 1
-            for b in con.execute("SELECT * FROM current_engram_concepts WHERE concept_id=?", (c,)).fetchall():
+            for b in con.execute("SELECT * FROM current_engram_concepts WHERE concept_id=? AND tenant_id=?", (c, tenant)).fetchall():
                 con.execute("""INSERT INTO engram_concepts(engram_id, tenant_id, concept_id, ontology_version, relation, source, supersedes, ts, note)
                                VALUES (?,?,?,?,?,?,?,?,?)""", (b["engram_id"], b["tenant_id"], t["id"], new_v, b["relation"], "merge", b["binding_id"], now_fn(), a.proposal))
-                con.execute("UPDATE engrams SET ontology_version=? WHERE engram_id=?", (new_v, b["engram_id"]))
+                con.execute("UPDATE engrams SET ontology_version=? WHERE engram_id=? AND tenant_id=?", (new_v, b["engram_id"], tenant))
                 report["reassigned_engrams"] += 1
         # 요지 엔그램: 구성원 규칙을 합친 새 후보. 구성원은 그대로 두고 출처로 연결한다.
         members = json.loads(p["evidence_json"] or "{}").get("member_engrams", [])
         if a.gist and members:
             gid = a.gist
-            rules = [con.execute("SELECT rule_content, scope, tenant_id FROM engrams WHERE engram_id=?", (m,)).fetchone() for m in members]
-            gist_rule = a.gist_rule or " / ".join(r[0] for r in rules if r)
+            rules = [require_engram(con, m, tenant_id=tenant) for m in members]
+            gist_rule = a.gist_rule or " / ".join(r["rule_content"] for r in rules)
             con.execute("""INSERT OR IGNORE INTO engrams(engram_id, tenant_id, scope, kind, priority, trigger_context, rule_content, strength, status, created_at, last_reactivated, ontology_version, notes)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", (gid, rules[0][2], rules[0][1], "gist_rule", "normal", f"{t['label']} 관련 작업", gist_rule,
-                                                                  min(r2[0] for r2 in con.execute(f"SELECT strength FROM engrams WHERE engram_id IN ({','.join('?'*len(members))})", members).fetchall()),
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", (gid, tenant, rules[0]["scope"], "gist_rule", "normal", f"{t['label']} 관련 작업", gist_rule,
+                                                                  min(r["strength"] for r in rules),
                                                                   "candidate", now_fn(), now_fn(), new_v, f"gist of {members} ({a.proposal})"))
+            require_engram(con, gid, tenant_id=tenant)   # IGNORE가 다른 테넌트의 같은 id를 남겼을 수 있다
             for m in members:
                 con.execute("INSERT OR IGNORE INTO engram_members(gist_engram_id, member_engram_id, proposal_id, ts) VALUES (?,?,?,?)", (gid, m, a.proposal, now_fn()))
-                for ev in con.execute("SELECT event_id, relation FROM engram_evidence WHERE engram_id=?", (m,)).fetchall():
+                for ev in con.execute("""SELECT ee.event_id, ee.relation FROM engram_evidence ee JOIN events e USING(event_id)
+                                         WHERE ee.engram_id=? AND e.tenant_id=?""", (m, tenant)).fetchall():
                     con.execute("INSERT OR IGNORE INTO engram_evidence(engram_id, event_id, relation) VALUES (?,?,?)", (gid, ev[0], ev[1]))
             con.execute("""INSERT INTO engram_concepts(engram_id, tenant_id, concept_id, ontology_version, relation, source, ts, note) VALUES (?,?,?,?,?,?,?,?)""",
-                        (gid, rules[0][2], t["id"], new_v, "about", "merge", now_fn(), a.proposal))
-            member_raw = " ".join(r[0] for r in rules if r)
-            cid, drift, score = check_rewrite(con, gid, gist_rule, now_fn, action="merge", reference=member_raw)
+                        (gid, tenant, t["id"], new_v, "about", "merge", now_fn(), a.proposal))
+            member_raw = " ".join(r["rule_content"] for r in rules)
+            cid, drift, score = check_rewrite(con, gid, gist_rule, now_fn, action="merge", reference=member_raw, tenant_id=tenant)
             report["gist"] = {"engram": gid, "members": members, "drift": drift, "score": score}
-    con.execute("UPDATE ontology_change_proposals SET status='approved', decided_at=?, applied_version=?, assignments_json=? WHERE proposal_id=?",
-                (now_fn(), new_v, json.dumps(assign, ensure_ascii=False), a.proposal))
+    con.execute("UPDATE ontology_change_proposals SET status='approved', decided_at=?, applied_version=?, assignments_json=? WHERE proposal_id=? AND tenant_id=?",
+                (now_fn(), new_v, json.dumps(assign, ensure_ascii=False), a.proposal, tenant))
     log(con, p["tenant_id"], None, f"ontology-{kind}-approve", json.dumps(report, ensure_ascii=False)[:500])
     con.commit()
     print(json.dumps(report, ensure_ascii=False, indent=1))
 
 
 def cmd_merge(a, connect, now_fn, log):
-    con = connect(a.db)
+    con = TenantConn(connect(a.db), a.tenant)
     if a.action == "propose":
         cs = [c.strip() for c in a.concepts.split(",") if c.strip()]
         if len(cs) < 2:
             sys.exit("병합에는 개념이 2개 이상 필요")
-        members = sorted({r[0] for c in cs for r in con.execute("SELECT engram_id FROM current_engram_concepts WHERE concept_id=?", (c,)).fetchall()})
+        for c in cs + ([a.into] if a.into else []):
+            reject_foreign_concept(con, c)
+        member_rows = {e["engram_id"]: e for c in cs for e in concept_engrams(con, c)}
+        members = sorted(member_rows)
         # 구성원 규칙끼리의 내용 유사도와 충돌(반박) 여부
-        texts = {m: tf(toks(con.execute("SELECT rule_content FROM engrams WHERE engram_id=?", (m,)).fetchone()[0])) for m in members}
+        texts = {m: tf(toks(member_rows[m]["rule_content"])) for m in members}
         sims = [cosine(texts[x], texts[y]) for i, x in enumerate(members) for y in members[i + 1:]]
-        conflicted = [m for m in members if con.execute("SELECT COUNT(*) FROM feedback WHERE engram_id=? AND verdict='contradict'", (m,)).fetchone()[0] > 0
-                      and con.execute("SELECT status FROM engrams WHERE engram_id=?", (m,)).fetchone()[0] in ("suppressed",)]
+        conflicted = [m for m in members if member_rows[m]["status"] == "suppressed" and con.execute(
+            "SELECT 1 FROM feedback WHERE engram_id=? AND tenant_id=? AND verdict='contradict'", (m, con.tenant_id)).fetchone()]
         pid = f"merge-{datetime.datetime.now(KST).strftime('%Y%m%d%H%M%S%f')}"
         into = a.into or "cls:" + "_".join(c.split(":", 1)[-1] for c in cs)[:60]
         ev = {"member_engrams": members, "mean_member_similarity": round(sum(sims) / len(sims), 3) if sims else None, "suppressed_members": conflicted}
@@ -710,12 +744,14 @@ def cmd_merge(a, connect, now_fn, log):
 
 
 # ---------------------------------------------------------------- 스키마 빠른 승격
-def schema_fit(con, engram_id):
+def schema_fit(con, engram_id, *, tenant_id=None):
     """후보 엔그램이 확립된 스키마 개념에 맞는지. 연결된 개념 중 활성 엔그램이 SCHEMA_MIN_ACTIVE 이상인 것이 있으면 적합."""
+    tenant = resolve_tenant(con, tenant_id)
     best = (0.0, None)
-    for b in current_bindings(con, engram_id):
+    for b in current_bindings(con, engram_id, tenant_id=tenant):
         n = con.execute("""SELECT COUNT(DISTINCT c.engram_id) FROM current_engram_concepts c JOIN engrams e USING(engram_id)
-                           WHERE c.concept_id=? AND e.status='active' AND c.engram_id<>?""", (b["concept_id"], engram_id)).fetchone()[0]
+                           WHERE c.concept_id=? AND c.tenant_id=? AND e.tenant_id=? AND e.status='active' AND c.engram_id<>?""",
+                        (b["concept_id"], tenant, tenant, engram_id)).fetchone()[0]
         fit = 1.0 if n >= SCHEMA_MIN_ACTIVE else n / SCHEMA_MIN_ACTIVE
         if fit > best[0]:
             best = (fit, b["concept_id"])
@@ -723,33 +759,42 @@ def schema_fit(con, engram_id):
 
 
 def cmd_promote_check(a, connect, now_fn, log):
-    con = connect(a.db)
-    seed_bindings(con, now_fn)
+    con = TenantConn(connect(a.db), a.tenant)
+    tenant = con.tenant_id
+    if a.engram:
+        require_engram(con, a.engram)
+    seed_bindings(con, now_fn, tenant)
     out = []
-    rows = con.execute("SELECT * FROM engrams WHERE status='candidate'" + (" AND engram_id=?" if a.engram else ""), ((a.engram,) if a.engram else ())).fetchall()
+    rows = con.execute("SELECT * FROM engrams WHERE status='candidate' AND tenant_id=?" + (" AND engram_id=?" if a.engram else ""),
+                       (tenant, *((a.engram,) if a.engram else ()))).fetchall()
     for r in rows:
         fit, concept = schema_fit(con, r["engram_id"])
         fast = fit >= SCHEMA_FIT_MIN
         need = a.fast_confirms if fast else a.normal_confirms
-        passed = con.execute("SELECT evaluation_id FROM evaluations WHERE engram_id=? AND passed=1 ORDER BY ts DESC LIMIT 1", (r["engram_id"],)).fetchone()
-        ok = bool(passed) and r["confirm_count"] >= need and r["strength"] >= 0.3
+        passed = con.execute("SELECT evaluation_id FROM evaluations WHERE engram_id=? AND tenant_id=? AND passed=1 ORDER BY ts DESC LIMIT 1", (r["engram_id"], tenant)).fetchone()
+        ok = bool(passed) and r["confirm_count"] >= need and r["strength"] >= PROMOTE_MIN_STRENGTH
         item = {"engram": r["engram_id"], "schema_concept": concept, "schema_fit": fit, "path": "schema_fast" if fast else "normal",
                 "confirms": r["confirm_count"], "needed_confirms": need, "passed_evaluation": bool(passed), "eligible": ok}
         if ok and a.apply:
-            con.execute("UPDATE engrams SET status='active', promoted_by=? WHERE engram_id=?", (passed[0], r["engram_id"]))
+            promote_engram(con, r["engram_id"], passed[0], tenant_id=tenant)
             log(con, r["tenant_id"], r["engram_id"], "promote", f"{item['path']} via {passed[0]}")
             item["promoted"] = True
         out.append(item)
-    con.commit()
+    if a.apply:
+        con.commit()
+    else:
+        con.rollback()   # 판정만 할 때는 아무것도 쓰지 않는다
     print(json.dumps(out, ensure_ascii=False, indent=1))
 
 
 def cmd_drift_check(a, connect, now_fn, log):
     """모든(또는 지정) 엔그램의 현재 규칙을 원본 근거 사건과 대조한다."""
-    con = connect(a.db)
+    con = TenantConn(connect(a.db), a.tenant)
+    if a.engram:
+        require_engram(con, a.engram)
     out = []
-    rows = con.execute("SELECT engram_id, rule_content FROM engrams WHERE status IN ('active','candidate')" + (" AND engram_id=?" if a.engram else ""),
-                       ((a.engram,) if a.engram else ())).fetchall()
+    rows = con.execute("SELECT engram_id, rule_content FROM engrams WHERE status IN ('active','candidate') AND tenant_id=?" + (" AND engram_id=?" if a.engram else ""),
+                       (con.tenant_id, *((a.engram,) if a.engram else ()))).fetchall()
     for eid, rule in rows:
         cid, drift, score = check_rewrite(con, eid, rule, now_fn, action="audit")
         out.append({"engram": eid, "score": None if score is None else round(score, 2), "drift": drift})
@@ -759,10 +804,13 @@ def cmd_drift_check(a, connect, now_fn, log):
 
 
 def cmd_review(a, connect, now_fn, log):
-    con = connect(a.db)
+    con = TenantConn(connect(a.db), a.tenant)
     if a.resolve:
-        con.execute("UPDATE review_queue SET status=?, resolution=?, resolved_at=? WHERE review_id=?", (a.status, a.resolve, now_fn(), a.review_id))
+        done = con.execute("UPDATE review_queue SET status=?, resolution=?, resolved_at=? WHERE review_id=? AND tenant_id=?",
+                           (a.status, a.resolve, now_fn(), a.review_id, con.tenant_id))
+        if done.rowcount != 1:
+            raise TenantBoundaryError(f"review {a.review_id} not found in tenant {con.tenant_id}")
         con.commit(); print("updated", a.review_id); return
-    for r in con.execute("SELECT * FROM review_queue WHERE status='open' ORDER BY review_id").fetchall():
+    for r in con.execute("SELECT * FROM review_queue WHERE status='open' AND tenant_id=? ORDER BY review_id", (con.tenant_id,)).fetchall():
         print(f"{r['review_id']}\t{r['kind']}\t{r['target_kind']}\t{r['target_id']}\t{r['concept_id'] or ''}\t{(r['detail'] or '')[:100]}")
-    print("migration_log:", con.execute("SELECT trigger, outcome, COUNT(*) FROM migration_log GROUP BY 1,2").fetchall())
+    print("migration_log:", con.execute("SELECT trigger, outcome, COUNT(*) FROM migration_log WHERE tenant_id=? GROUP BY 1,2", (con.tenant_id,)).fetchall())

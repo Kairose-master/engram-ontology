@@ -7,6 +7,9 @@ engram.py가 import 한다. 생체 기억 연구와의 대응은 proposal.md의 
 import datetime, json, math, re, sys
 from collections import Counter, defaultdict
 
+from tenant_guard import (PROMOTE_MIN_STRENGTH, TenantBoundaryError, TenantConn, promote_engram, require_engram,
+                          require_event, resolve_tenant)
+
 KST = datetime.timezone(datetime.timedelta(hours=9))
 
 # --- 파라미터 (초기값) ---
@@ -95,11 +98,9 @@ def resolve_concept(con, concept, from_version, to_version):
 
 
 # ---------------------------------------------------------------- 포착 시 처리
-def capture_event(con, event_id, now_fn, version=None):
+def capture_event(con, event_id, now_fn, version=None, *, tenant_id=None):
     """이벤트 하나에 대해: 시간 특징 기록, 포착 시 라벨(없으면 unclassified), 태그 판정."""
-    e = con.execute("SELECT * FROM events WHERE event_id=?", (event_id,)).fetchone()
-    if e is None:
-        return
+    e = require_event(con, event_id, tenant_id=tenant_id)
     version = version or current_version(con) or "v1"
     t = parse_iso(e["ts"]) if e["ts"] else None
     if t:
@@ -121,59 +122,73 @@ def capture_event(con, event_id, now_fn, version=None):
                     (event_id, e["tenant_id"], src, TAG_SALIENCE.get(src, 0.5), e["ts"] or now_fn()))
 
 
-def backfill_capture(con, now_fn):
+def backfill_capture(con, now_fn, tenant=None):
+    """tenant=None은 운영자 배치용: 모든 테넌트를 돌지만 행마다 소유 테넌트 안에서만 처리한다."""
     con.execute("INSERT OR IGNORE INTO ontology_versions(version, created_at, note, status) VALUES (?,?,?,?)",
                 ("v1", now_fn(), "initial ontology", "current"))
+    tf, tp = tenant_filter(tenant)
     n = 0
-    for (eid,) in con.execute("SELECT event_id FROM events").fetchall():
-        capture_event(con, eid, now_fn)
+    for eid, owner in con.execute("SELECT event_id, tenant_id FROM events WHERE 1=1" + tf, tp).fetchall():
+        capture_event(con, eid, now_fn, tenant_id=owner)
         n += 1
     # 피드백이 가리키는 엔그램의 근거 사건은 피드백 출처로 태그
-    for fb in con.execute("SELECT * FROM feedback WHERE engram_id IS NOT NULL").fetchall():
-        for (ev,) in con.execute("SELECT event_id FROM engram_evidence WHERE engram_id=?", (fb["engram_id"],)).fetchall():
+    for fb in con.execute("SELECT * FROM feedback WHERE engram_id IS NOT NULL" + tf, tp).fetchall():
+        for (ev,) in con.execute("""SELECT ee.event_id FROM engram_evidence ee JOIN events e USING(event_id) JOIN engrams g USING(engram_id)
+                                    WHERE ee.engram_id=? AND e.tenant_id=? AND g.tenant_id=?""",
+                                 (fb["engram_id"], fb["tenant_id"], fb["tenant_id"])).fetchall():
             con.execute("INSERT OR IGNORE INTO event_tags(event_id, tenant_id, tag_source, salience, tagged_at) VALUES (?,?,?,?,?)",
                         (ev, fb["tenant_id"], fb["source"], TAG_SALIENCE.get(fb["source"], 0.5), fb["ts"]))
-    refresh_time_features_feedback(con)
+    refresh_time_features_feedback(con, tenant)
     return n
 
 
-def refresh_time_features_feedback(con):
-    rows = con.execute("SELECT feedback_id, engram_id, ts FROM feedback ORDER BY engram_id, ts").fetchall()
+def tenant_filter(tenant, column="tenant_id"):
+    return (f" AND {column}=?", (tenant,)) if tenant else ("", ())
+
+
+def refresh_time_features_feedback(con, tenant=None):
+    tf, tp = tenant_filter(tenant)
+    rows = con.execute("SELECT feedback_id, engram_id, ts, tenant_id FROM feedback WHERE 1=1" + tf + " ORDER BY tenant_id, engram_id, ts", tp).fetchall()
     last = {}
-    for fid, eid, ts in rows:
+    for fid, eid, ts, owner in rows:
         t = parse_iso(ts)
         if not t:
             continue
         tl = t.astimezone(KST)
         sp = None
-        if eid in last:
-            sp = (t - last[eid]).total_seconds() / 86400
-        last[eid] = t
+        if (owner, eid) in last:
+            sp = (t - last[owner, eid]).total_seconds() / 86400
+        last[owner, eid] = t
         con.execute("INSERT OR REPLACE INTO feedback_time_features(feedback_id, local_hour, tod_bin, spacing_days) VALUES (?,?,?,?)",
                     (fid, tl.hour, tod_bin(tl.hour), sp))
 
 
 # ---------------------------------------------------------------- ACT-R 활성화
-def rebuild_uses(con):
+def rebuild_uses(con, tenant=None):
     """사용 이력 = 생성 + 근거 사건 시각 + 피드백(확인·재인출·반박) + 기록된 인출. 중복은 무시."""
-    con.execute("DELETE FROM engram_uses WHERE kind IN ('created','evidence','confirm','reactivate','contradict','refine')")
-    for r in con.execute("SELECT engram_id, tenant_id, created_at FROM engrams").fetchall():
+    tf, tp = tenant_filter(tenant)
+    con.execute("DELETE FROM engram_uses WHERE kind IN ('created','evidence','confirm','reactivate','contradict','refine')" + tf, tp)
+    for r in con.execute("SELECT engram_id, tenant_id, created_at FROM engrams WHERE 1=1" + tf, tp).fetchall():
         # 시드 엔그램의 created_at은 DB 적재 시각이다. 근거 사건이 더 이르면 가장 이른 근거 시각을 생성 시각으로 본다.
         ev = con.execute("""SELECT MIN(e.ts) FROM engram_evidence ee JOIN events e USING(event_id)
-                            WHERE ee.engram_id=? AND e.ts IS NOT NULL AND e.ts_quality != 'file_mtime_unreliable_folder_copied_2026-12-21'""", (r[0],)).fetchone()[0]
+                            WHERE ee.engram_id=? AND e.tenant_id=? AND e.ts IS NOT NULL AND e.ts_quality != 'file_mtime_unreliable_folder_copied_2026-12-21'""", (r[0], r[1])).fetchone()[0]
         t0 = r[2]
         if ev and parse_iso(ev) and parse_iso(r[2]) and parse_iso(ev) < parse_iso(r[2]):
             t0 = ev
         con.execute("INSERT INTO engram_uses(engram_id, tenant_id, ts, kind) VALUES (?,?,?,?)", (r[0], r[1], t0, "created"))
     for r in con.execute("""SELECT ee.engram_id, e.tenant_id, e.ts, ee.event_id FROM engram_evidence ee JOIN events e USING(event_id)
-                            WHERE e.ts IS NOT NULL AND e.ts_quality != 'file_mtime_unreliable_folder_copied_2026-12-21'""").fetchall():
+                            JOIN engrams g ON g.engram_id=ee.engram_id AND g.tenant_id=e.tenant_id
+                            WHERE e.ts IS NOT NULL AND e.ts_quality != 'file_mtime_unreliable_folder_copied_2026-12-21'""" + tenant_filter(tenant, "e.tenant_id")[0], tp).fetchall():
         con.execute("INSERT INTO engram_uses(engram_id, tenant_id, ts, kind, ref) VALUES (?,?,?,?,?)", (r[0], r[1], r[2], "evidence", r[3]))
-    for r in con.execute("SELECT engram_id, tenant_id, ts, verdict, feedback_id FROM feedback WHERE engram_id IS NOT NULL").fetchall():
+    for r in con.execute("""SELECT f.engram_id, f.tenant_id, f.ts, f.verdict, f.feedback_id FROM feedback f
+                            JOIN engrams g ON g.engram_id=f.engram_id AND g.tenant_id=f.tenant_id WHERE 1=1""" + tenant_filter(tenant, "f.tenant_id")[0], tp).fetchall():
         con.execute("INSERT INTO engram_uses(engram_id, tenant_id, ts, kind, ref) VALUES (?,?,?,?,?)", (r[0], r[1], r[2], r[3], r[4]))
 
 
-def activation(con, engram_id, ref):
-    ts = [parse_iso(r[0]) for r in con.execute("SELECT ts FROM engram_uses WHERE engram_id=?", (engram_id,)).fetchall()]
+def activation(con, engram_id, ref, *, tenant_id=None):
+    tenant = resolve_tenant(con, tenant_id)
+    require_engram(con, engram_id, tenant_id=tenant)
+    ts = [parse_iso(r[0]) for r in con.execute("SELECT ts FROM engram_uses WHERE engram_id=? AND tenant_id=?", (engram_id, tenant)).fetchall()]
     s = 0.0
     for t in ts:
         if t is None:
@@ -185,12 +200,13 @@ def activation(con, engram_id, ref):
     return math.log(s) if s > 0 else None
 
 
-def recompute_activation(con, ref):
-    rebuild_uses(con)
+def recompute_activation(con, ref, tenant=None):
+    rebuild_uses(con, tenant)
+    tf, tp = tenant_filter(tenant)
     out = {}
-    for (eid,) in con.execute("SELECT engram_id FROM engrams").fetchall():
-        b = activation(con, eid, ref)
-        con.execute("UPDATE engrams SET activation=? WHERE engram_id=?", (b, eid))
+    for eid, owner in con.execute("SELECT engram_id, tenant_id FROM engrams WHERE 1=1" + tf, tp).fetchall():
+        b = activation(con, eid, ref, tenant_id=owner)
+        con.execute("UPDATE engrams SET activation=? WHERE engram_id=? AND tenant_id=?", (b, eid, owner))
         out[eid] = b
     return out
 
@@ -208,14 +224,12 @@ def cmd_migrate(a, connect, now_fn, log):
 
 def cmd_label(a, connect, now_fn, log):
     """재라벨링: 원본 사건은 건드리지 않고 새 라벨 행을 추가하며 이전 라벨을 supersedes로 가리킨다."""
-    con = connect(a.db)
-    e = con.execute("SELECT * FROM events WHERE event_id=?", (a.event,)).fetchone()
-    if e is None:
-        sys.exit("no such event")
+    con = TenantConn(connect(a.db), a.tenant)
+    e = require_event(con, a.event)
     version = a.version or current_version(con) or "v1"
     if a.concept != "unclassified" and a.concept not in valid_concepts(con, version):
         sys.exit(f"concept {a.concept} is not in the ontology (use 'unclassified' or add the concept first)")
-    prev = con.execute("SELECT label_id FROM current_event_labels WHERE event_id=? AND facet=?", (a.event, a.facet)).fetchone()
+    prev = con.execute("SELECT label_id FROM current_event_labels WHERE event_id=? AND facet=? AND tenant_id=?", (a.event, a.facet, con.tenant_id)).fetchone()
     con.execute("""INSERT INTO event_labels(event_id, tenant_id, concept_id, ontology_version, facet, labeler, confidence, supersedes, ts, note)
                    VALUES (?,?,?,?,?,?,?,?,?,?)""",
                 (a.event, e["tenant_id"], a.concept, version, a.facet, a.labeler, a.confidence, prev[0] if prev else None, now_fn(), a.note))
@@ -255,12 +269,12 @@ def cmd_ontology_version(a, connect, now_fn, log):
 
 def cmd_concept_decide(a, connect, now_fn, log):
     """개념 후보 승인/기각. 승인하면 현재 온톨로지 버전에 개념을 추가하고 근거 미분류 사건을 재라벨링한다."""
-    con = connect(a.db)
-    c = con.execute("SELECT * FROM concept_candidates WHERE candidate_id=?", (a.candidate,)).fetchone()
+    con = TenantConn(connect(a.db), a.tenant)
+    c = con.execute("SELECT * FROM concept_candidates WHERE candidate_id=? AND tenant_id=?", (a.candidate, con.tenant_id)).fetchone()
     if c is None:
-        sys.exit("no such candidate")
+        raise TenantBoundaryError(f"concept candidate {a.candidate} not found in tenant {con.tenant_id}")
     if a.reject:
-        con.execute("UPDATE concept_candidates SET status='rejected' WHERE candidate_id=?", (a.candidate,))
+        con.execute("UPDATE concept_candidates SET status='rejected' WHERE candidate_id=? AND tenant_id=?", (a.candidate, con.tenant_id))
         con.commit(); print("rejected", a.candidate); return
     version = current_version(con) or "v1"
     node = a.node or ("cls:" + re.sub(r"\W+", "_", c["proposed_label"]))
@@ -269,12 +283,12 @@ def cmd_concept_decide(a, connect, now_fn, log):
     n = 0
     if a.relabel:
         for ev in json.loads(c["evidence_event_ids"]):
-            prev = con.execute("SELECT label_id, concept_id FROM current_event_labels WHERE event_id=? AND facet='activity'", (ev,)).fetchone()
+            prev = con.execute("SELECT label_id, concept_id FROM current_event_labels WHERE event_id=? AND tenant_id=? AND facet='activity'", (ev, con.tenant_id)).fetchone()
             if prev and prev[1] == "unclassified":
                 con.execute("""INSERT INTO event_labels(event_id, tenant_id, concept_id, ontology_version, facet, labeler, supersedes, ts, note)
                                VALUES (?,?,?,?,?,?,?,?,?)""", (ev, c["tenant_id"], node, version, "activity", "cron_relabel", prev[0], now_fn(), a.candidate))
                 n += 1
-    con.execute("UPDATE concept_candidates SET status='accepted' WHERE candidate_id=?", (a.candidate,))
+    con.execute("UPDATE concept_candidates SET status='accepted' WHERE candidate_id=? AND tenant_id=?", (a.candidate, con.tenant_id))
     log(con, c["tenant_id"], None, "concept-accept", f"{a.candidate} -> {node}, relabeled {n}")
     con.commit()
     print("accepted", a.candidate, "as", node, "relabeled", n)
@@ -282,8 +296,15 @@ def cmd_concept_decide(a, connect, now_fn, log):
 
 def mine_unclassified(con, tenant, run_id, now_fn, dry):
     """미분류 사건의 요약에서 여러 사건에 반복되는 표현을 새 개념 후보로 제안한다."""
-    q = "SELECT event_id, summary, activity FROM unclassified_events" + (" WHERE tenant_id=?" if tenant else "")
-    rows = con.execute(q, ((tenant,) if tenant else ())).fetchall()
+    if not tenant:
+        # 전체 배치: 테넌트마다 따로 캐서 후보의 근거가 섞이지 않게 한다.
+        total = {"unclassified_events": 0, "proposed": []}
+        for (t,) in con.execute("SELECT tenant_id FROM tenants ORDER BY tenant_id").fetchall():
+            part = mine_unclassified(con, t, f"{run_id}-{t}", now_fn, dry)
+            total["unclassified_events"] += part["unclassified_events"]
+            total["proposed"] += part["proposed"]
+        return total
+    rows = con.execute("SELECT event_id, summary, activity FROM unclassified_events WHERE tenant_id=?", (tenant,)).fetchall()
     known = set()
     for (lab,) in con.execute("SELECT label FROM ontology_nodes").fetchall():
         known |= set(toks(lab))
@@ -298,7 +319,7 @@ def mine_unclassified(con, tenant, run_id, now_fn, dry):
         if len(evs) < CONCEPT_MIN_SUPPORT:
             continue
         # 이미 제안된 후보는 건너뜀
-        if con.execute("SELECT 1 FROM concept_candidates WHERE proposed_label=? AND status='proposed'", (w,)).fetchone():
+        if con.execute("SELECT 1 FROM concept_candidates WHERE proposed_label=? AND tenant_id=? AND status='proposed'", (w, tenant)).fetchone():
             continue
         props.append((w, sorted(evs)))
     props = props[:10]
@@ -306,7 +327,7 @@ def mine_unclassified(con, tenant, run_id, now_fn, dry):
         for i, (w, evs) in enumerate(props):
             cid = f"cc-{run_id}-{i+1}"
             con.execute("""INSERT OR IGNORE INTO concept_candidates(candidate_id, tenant_id, proposed_label, support_count, evidence_event_ids, status, run_id, created_at)
-                           VALUES (?,?,?,?,?,?,?,?)""", (cid, tenant or "default", w, len(evs), json.dumps(evs, ensure_ascii=False), "proposed", run_id, now_fn()))
+                           VALUES (?,?,?,?,?,?,?,?)""", (cid, tenant, w, len(evs), json.dumps(evs, ensure_ascii=False), "proposed", run_id, now_fn()))
     return {"unclassified_events": len(rows), "proposed": [{"label": w, "support": len(evs)} for w, evs in props]}
 
 
@@ -329,7 +350,7 @@ def cmd_consolidate(a, connect, now_fn, log):
     run_id = "run-" + datetime.datetime.now(KST).strftime("%Y%m%d%H%M%S%f")
     dry = a.dry_run
     report = {"run_id": run_id, "at": ref.isoformat(timespec="seconds"), "dry_run": dry, "tenant": a.tenant}
-    backfill_capture(con, now_fn)
+    backfill_capture(con, now_fn, a.tenant)
     tf = " AND tenant_id=?" if a.tenant else ""
     tp = (a.tenant,) if a.tenant else ()
 
@@ -356,7 +377,7 @@ def cmd_consolidate(a, connect, now_fn, log):
                         "neighbors_in_tag_window": sorted(neighbors), "since_last_run": last}
 
     # 2) 활성화 재계산 (ACT-R)
-    acts = recompute_activation(con, ref)
+    acts = recompute_activation(con, ref, a.tenant)
     report["activation"] = {k: (round(v, 3) if v is not None else None) for k, v in sorted(acts.items())}
 
     # 3) 감쇠: 엔그램별 안정성(stability_days)을 반감기로 사용. 기준 시각은 last_reactivated.
@@ -377,7 +398,7 @@ def cmd_consolidate(a, connect, now_fn, log):
             st = "suppressed"
         if abs(s - r["strength"]) > 1e-9 or st != r["status"]:
             decayed.append({"engram": r["engram_id"], "from": round(r["strength"], 3), "to": round(s, 3), "status": st})
-        con.execute("UPDATE engrams SET strength=?, status=? WHERE engram_id=?", (s, st, r["engram_id"]))
+        con.execute("UPDATE engrams SET strength=?, status=? WHERE engram_id=? AND tenant_id=?", (s, st, r["engram_id"], r["tenant_id"]))
     report["decay"] = decayed
 
     # 4) 병합: 같은 tenant·scope·kind이고 규칙 토큰 자카드 >= MERGE_JACCARD 인 후보/활성 쌍. 약한 쪽을 retired, merged_into 기록.
@@ -399,8 +420,9 @@ def cmd_consolidate(a, connect, now_fn, log):
                 keep, drop = drop, keep
             merged.append({"keep": keep["engram_id"], "drop": drop["engram_id"], "similarity": round(sim, 2)})
             gone.add(drop["engram_id"])
-            con.execute("UPDATE engrams SET status='retired', merged_into=? WHERE engram_id=?", (keep["engram_id"], drop["engram_id"]))
-            for ev in con.execute("SELECT event_id, relation FROM engram_evidence WHERE engram_id=?", (drop["engram_id"],)).fetchall():
+            con.execute("UPDATE engrams SET status='retired', merged_into=? WHERE engram_id=? AND tenant_id=?", (keep["engram_id"], drop["engram_id"], drop["tenant_id"]))
+            for ev in con.execute("""SELECT ee.event_id, ee.relation FROM engram_evidence ee JOIN events e USING(event_id)
+                                     WHERE ee.engram_id=? AND e.tenant_id=?""", (drop["engram_id"], drop["tenant_id"])).fetchall():
                 con.execute("INSERT OR IGNORE INTO engram_evidence(engram_id, event_id, relation) VALUES (?,?,?)", (keep["engram_id"], ev[0], ev[1]))
             con.execute("INSERT INTO engram_versions(engram_id, ts, rule_content, strength, status, reason) VALUES (?,?,?,?,?,?)",
                         (drop["engram_id"], ref.isoformat(timespec="seconds"), drop["rule_content"], drop["strength"], "retired", f"merged into {keep['engram_id']}"))
@@ -412,16 +434,16 @@ def cmd_consolidate(a, connect, now_fn, log):
         lastu = parse_iso(r["last_reactivated"] or r["created_at"])
         if lastu and (ref - lastu).total_seconds() / 86400 >= PRUNE_AFTER_DAYS and r["priority"] != "critical":
             pruned.append(r["engram_id"])
-            con.execute("UPDATE engrams SET status='retired' WHERE engram_id=?", (r["engram_id"],))
+            con.execute("UPDATE engrams SET status='retired' WHERE engram_id=? AND tenant_id=?", (r["engram_id"], r["tenant_id"]))
     report["prune"] = pruned
 
     # 6) 승격: 통과한 평가가 있고 강도가 기준 이상인 candidate만. 평가 없는 후보는 승격하지 않는다.
     promoted, blocked = [], []
     for r in con.execute("SELECT * FROM engrams WHERE status='candidate'" + tf, tp).fetchall():
-        ev = con.execute("SELECT evaluation_id FROM evaluations WHERE engram_id=? AND passed=1 ORDER BY ts DESC LIMIT 1", (r["engram_id"],)).fetchone()
-        if ev and r["strength"] >= 0.3:
+        ev = con.execute("SELECT evaluation_id FROM evaluations WHERE engram_id=? AND tenant_id=? AND passed=1 ORDER BY ts DESC LIMIT 1", (r["engram_id"], r["tenant_id"])).fetchone()
+        if ev and r["strength"] >= PROMOTE_MIN_STRENGTH:
             promoted.append(r["engram_id"])
-            con.execute("UPDATE engrams SET status='active', promoted_by=? WHERE engram_id=?", (ev[0], r["engram_id"]))
+            promote_engram(con, r["engram_id"], ev[0], tenant_id=r["tenant_id"])
         else:
             blocked.append(r["engram_id"])
     report["promote"] = {"promoted": promoted, "still_candidate": blocked}
@@ -429,14 +451,14 @@ def cmd_consolidate(a, connect, now_fn, log):
     # 7) 대기 중 수정: 재공고화 창이 다시 열렸거나(최근 인출·반박) 사용자 출처면 적용, 아니면 계속 대기
     applied = []
     for p in con.execute("SELECT * FROM pending_refinements WHERE status='pending'" + tf, tp).fetchall():
-        e = con.execute("SELECT * FROM engrams WHERE engram_id=?", (p["engram_id"],)).fetchone()
+        e = con.execute("SELECT * FROM engrams WHERE engram_id=? AND tenant_id=?", (p["engram_id"], p["tenant_id"])).fetchone()
         lu = parse_iso(e["labile_until"]) if e and e["labile_until"] else None
         if e and ((lu and lu >= ref) or p["source"] == "user"):
             new_status = "active" if (e["status"] == "active" and p["source"] == "user") else "candidate"
             con.execute("INSERT INTO engram_versions(engram_id, ts, rule_content, strength, status, reason) VALUES (?,?,?,?,?,?)",
                         (e["engram_id"], ref.isoformat(timespec="seconds"), e["rule_content"], e["strength"], e["status"], "before pending refine"))
-            con.execute("UPDATE engrams SET rule_content=?, status=?, reconsolidation_count=reconsolidation_count+1 WHERE engram_id=?",
-                        (p["replacement_rule"], new_status, e["engram_id"]))
+            con.execute("UPDATE engrams SET rule_content=?, status=?, reconsolidation_count=reconsolidation_count+1 WHERE engram_id=? AND tenant_id=?",
+                        (p["replacement_rule"], new_status, e["engram_id"], e["tenant_id"]))
             con.execute("UPDATE pending_refinements SET status='applied' WHERE pending_id=?", (p["pending_id"],))
             applied.append(p["engram_id"])
     report["pending_refinements_applied"] = applied
@@ -456,8 +478,9 @@ def cmd_consolidate(a, connect, now_fn, log):
 
 
 def cmd_labels(a, connect):
-    con = connect(a.db)
-    for r in con.execute("""SELECT concept_id, COUNT(*) n FROM current_event_labels WHERE facet='activity' GROUP BY concept_id ORDER BY n DESC"""):
+    con = TenantConn(connect(a.db), a.tenant)
+    tp = (con.tenant_id,)
+    for r in con.execute("""SELECT concept_id, COUNT(*) n FROM current_event_labels WHERE facet='activity' AND tenant_id=? GROUP BY concept_id ORDER BY n DESC""", tp):
         print(f"{r[1]:4d}  {r[0]}")
-    print("label rows (incl. history):", con.execute("SELECT COUNT(*) FROM event_labels").fetchone()[0])
-    print("tags:", con.execute("SELECT tag_source, COUNT(*) FROM event_tags GROUP BY tag_source").fetchall())
+    print("label rows (incl. history):", con.execute("SELECT COUNT(*) FROM event_labels WHERE tenant_id=?", tp).fetchone()[0])
+    print("tags:", con.execute("SELECT tag_source, COUNT(*) FROM event_tags WHERE tenant_id=? GROUP BY tag_source", tp).fetchall())

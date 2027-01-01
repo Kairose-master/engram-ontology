@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import engram
 import bio_ext
 import concept_ext
+from tenant_guard import TenantBoundaryError
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from jsonschema import Draft202012Validator
@@ -751,6 +752,8 @@ class Gate:
             return True, {**wrap(result), "receipt": receipt}
         except Denied as e:
             err = e
+        except TenantBoundaryError:
+            err = Denied("tenant_mismatch", "다른 테넌트의 자료에는 접근할 수 없습니다.")
         except Exception:
             err = Denied("internal_error", "처리를 완료할 수 없어 요청을 거부했습니다.")
         out = {"error": {"code": err.code, "message": err.message}}
@@ -825,7 +828,7 @@ class Gate:
 
     def tenant_bindings(self, con, t, eid):
         return [self.own(con, "ontology_nodes", "node_id", b["concept_id"], t)
-                for b in concept_ext.current_bindings(con, eid) if b["tenant_id"] == t]
+                for b in concept_ext.current_bindings(con, eid, tenant_id=t)]
 
     def seed_one(self, con, t, eid):
         # 기존 seed_bindings와 달리 현재 테넌트의 해당 엔그램만 초기화한다.
@@ -842,11 +845,14 @@ class Gate:
     def check_migration_scope(self, con, t, eid):
         """기존 지연 이전 함수가 다른 테넌트 자료를 읽거나 쓰지 않는지 사전에 확인한다."""
         cur = concept_ext.current_version(con)
-        bs = concept_ext.current_bindings(con, eid)
-        for b in bs:
-            if b["tenant_id"] != t:
-                deny("tenant_mismatch", "다른 테넌트의 연결이 포함되어 있습니다.")
-        ev = concept_ext.evidence_events(con, eid)
+        # 공용 조회 함수는 다른 테넌트의 행을 걸러내므로, 섞인 행이 있는지는 여기서 직접 확인해 거부한다.
+        if con.execute("SELECT 1 FROM current_engram_concepts WHERE engram_id=? AND tenant_id<>?", (eid, t)).fetchone():
+            deny("tenant_mismatch", "다른 테넌트의 연결이 포함되어 있습니다.")
+        if con.execute("""SELECT 1 FROM engram_evidence x JOIN events e USING(event_id)
+                          WHERE x.engram_id=? AND e.tenant_id<>?""", (eid, t)).fetchone():
+            deny("tenant_mismatch", "다른 테넌트의 자료에는 접근할 수 없습니다.")
+        bs = concept_ext.current_bindings(con, eid, tenant_id=t)
+        ev = concept_ext.evidence_events(con, eid, tenant_id=t)
         concepts = [(b["concept_id"], b["ontology_version"]) for b in bs]
         for e in ev:
             self.own(con, "events", "event_id", e["event_id"], t)
@@ -908,9 +914,9 @@ class Gate:
                             (eid, t, ts, clean(p.get("task", ""))[:200]))
                 window = concept_ext.window_until(ts)
                 con.execute("UPDATE engrams SET labile_until=? WHERE engram_id=? AND tenant_id=?", (window, eid, t))
-                migrations += concept_ext.migrate_engram(con, eid, "retrieval", engram.now, window)
+                migrations += concept_ext.migrate_engram(con, eid, "retrieval", engram.now, window, tenant_id=t)
                 for e in events:
-                    migrations += concept_ext.migrate_event_label(con, e, "retrieval", engram.now)
+                    migrations += concept_ext.migrate_event_label(con, e, "retrieval", engram.now, tenant_id=t)
             return {"tenant_id": t, "retrieved": [x["engram_id"] for x in found["engrams"]], "migrations": migrations}
         deny("unknown_operation", "지원하지 않는 작업입니다.")
 
