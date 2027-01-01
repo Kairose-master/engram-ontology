@@ -1,6 +1,6 @@
 # Tools
 
-Two small command-line tools, written in Python on top of [RDFLib](https://rdflib.readthedocs.io/) and [pySHACL](https://github.com/RDFLib/pySHACL).
+Command-line tools written in Python on top of [RDFLib](https://rdflib.readthedocs.io/) and [pySHACL](https://github.com/RDFLib/pySHACL).
 
 ## Install
 
@@ -19,6 +19,16 @@ PYTHONPATH=tools python -m engram_ontology validate examples/support-agent.ttl
 ```
 
 The validator loads `shapes/engram.shacl.ttl` and `ontology/engram.ttl` from the repository root. Exit code 0 means the data conforms.
+
+## Check evidence
+
+```bash
+python -m engram_ontology check-evidence examples/evidence-grounding.ttl
+```
+
+The checker reads the RDF files as one graph. It compares each quote against its raw event's `eng:summary`, or `eng:content` if there is no summary. If a literal match fails, it tries Unicode NFC normalization, case folding and whitespace collapsing. A position selector paired with a quote must select the exact, unnormalized quote at its 0-based, end-exclusive offsets. A segment with only a position selector has no quote to check.
+
+Run `validate` for structural constraints. `check-evidence` reports status or position mismatches and engrams citing a quote that was not found. These exit 1. A recorded `eng:unchecked` is reported without a status mismatch. Missing source text is reported without failing unless you pass `--strict-missing`. Neither command changes the data.
 
 ## Export SQLite to RDF
 

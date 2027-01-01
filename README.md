@@ -45,7 +45,7 @@ The namespace IRI is the GitHub Pages URL of this repository, where the [namespa
 | `ontology/engram.ttl` | The vocabulary (OWL/RDFS) | CC BY 4.0 |
 | `shapes/engram.shacl.ttl` | SHACL shapes | CC BY 4.0 |
 | `examples/` | Synthetic examples in Turtle | CC BY 4.0 |
-| `tools/` | Validation CLI and SQLite-to-RDF exporter | Apache-2.0 |
+| `tools/` | SHACL validation, evidence checking and SQLite-to-RDF export | Apache-2.0 |
 | `tests/` | pytest tests | Apache-2.0 |
 
 ## Core model
@@ -106,7 +106,7 @@ flowchart LR
 | `eng:status` | object | `eng:candidate`, `eng:active` or `eng:archived`. |
 | `eng:tenant` | object | Owning tenant. |
 | `eng:triggerContext` | datatype (string) | Cue in which the engram should be retrieved. |
-| `eng:content` | datatype (string) | Text carried by an engram or engram version. |
+| `eng:content` | datatype (string) | Text carried by an engram, engram version, rejected claim or raw event. |
 | `eng:immutable` | datatype (boolean) | Marks an append-only record. |
 | `eng:hasEvidence` | object (sub-property of `prov:wasDerivedFrom`) | Raw event grounding an engram. |
 | `eng:promotedBy` | object | Evaluation gate that promoted the engram. |
@@ -152,6 +152,22 @@ How mapping kinds relate to SKOS:
 | `eng:gateSubject`, `eng:usedEvaluation`, `eng:gateDecision`, `eng:promotionPath` | Evaluation gate contents. |
 | `eng:driftDetected`, `eng:checkedSubject` | Derivation check contents. |
 
+### Evidence and rejected claims
+
+| Term | Meaning |
+|---|---|
+| `eng:EvidenceSegment` | A passage of a raw event, modeled as a `prov:Entity` and an `oa:SpecificResource`. |
+| `eng:EvidenceCheck` | A `prov:Activity` that checks a quote against its source. |
+| `eng:RejectedClaim` | A `prov:Entity` kept with a rejection reason, never retrieved as memory. |
+| `eng:hasEvidenceSegment` | Passage supporting an engram. |
+| `eng:citedSegment` | Passage cited by a rejected claim, if any. |
+| `eng:checkedSegment` | Segment examined by an evidence check. |
+| `eng:verificationStatus`, `eng:VerificationStatus` | `eng:verbatim`, `eng:normalizedMatch`, `eng:notFound` or `eng:unchecked`. |
+| `eng:rejectionReason`, `eng:RejectionReason` | `eng:evidenceNotFound`, `eng:sourceMissing`, `eng:schemaViolation`, `eng:conflictingClaim`, `eng:unresolvedReference` or another typed reason. |
+| `eng:page`, `eng:line` | Optional 1-based page and starting line in the source. |
+
+With [PROV-O](https://www.w3.org/TR/prov-o/), the engram keeps `prov:wasDerivedFrom` links to raw events, while a segment can record its quotation source with `prov:wasQuotedFrom`. The [Web Annotation Data Model](https://www.w3.org/TR/annotation-model/) (`oa:` is `http://www.w3.org/ns/oa#`) supplies `oa:hasSource` and `oa:hasSelector`. A text quote selector records `oa:exact` and can include `oa:prefix` and `oa:suffix`; a text position selector records 0-based Unicode code-point offsets with an inclusive `oa:start` and exclusive `oa:end`. Matching a quote locates it in the source; it does not establish that the quote entails the claim.
+
 Every term in `ontology/engram.ttl` has an `rdfs:comment`, and the test suite checks this.
 
 ## SHACL shapes
@@ -166,7 +182,9 @@ Every term in `ontology/engram.ttl` has an `rdfs:comment`, and the test suite ch
 - a completed lazy migration records the mapping used and a resulting binding that supersedes the old one;
 - untrusted feedback is not marked as applied;
 - receipts are signed and name their issuer;
-- an evaluation gate promotes only when it used a passed evaluation of the same engram.
+- an evaluation gate promotes only when it used a passed evaluation of the same engram;
+- evidence segments identify one raw event and have a quote or position selector; an engram may omit segments, but cannot cite a segment marked `eng:notFound` or one from outside its derivation events;
+- rejected claims belong to a tenant, have one reason and identify what was claimed; they cannot also be engrams.
 
 Immutability over time cannot be checked from one RDF snapshot. The shapes require the explicit marker, and the store must enforce append-only behaviour, for example with database triggers that reject updates and deletes.
 
@@ -176,6 +194,7 @@ All examples are **synthetic**.
 
 - [`examples/support-agent.ttl`](examples/support-agent.ttl): a generic customer-support agent. It shows capture-time labeling (including an unclassified event and a concept candidate), engrams derived from events, evaluation-gated promotion, a split of "refund request" into two concepts with mappings, lazy migration on retrieval (one clean migration and one ambiguous split sent for review), reconsolidation with a kept version, and client feedback marked as untrusted data with a signed receipt.
 - [`examples/coding-agent.ttl`](examples/coding-agent.ttl): a generic coding agent. It shows a merge of two concepts into a gist concept, a gist engram with member engrams, a scheduled lazy migration, and an archived engram.
+- [`examples/evidence-grounding.ttl`](examples/evidence-grounding.ttl): verbatim and normalized evidence, a recorded check and claims retained with rejection reasons. The [SPARQL queries](examples/queries/) list citations and rejected claims and flag citations for review.
 
 ## Tools
 
@@ -184,6 +203,7 @@ See [tools/README.md](tools/README.md).
 ```bash
 pip install -e ".[test]"
 python -m engram_ontology validate examples/*.ttl
+python -m engram_ontology check-evidence examples/evidence-grounding.ttl
 python -m engram_ontology export path/to/store.db -o export.ttl
 python -m pytest -q
 ```
@@ -228,7 +248,7 @@ See [CITATION.cff](CITATION.cff). Author: Jinwoo Jang (장진우), GitHub [Kairo
 
 ## Status
 
-Version 0.1.0, an initial draft. Terms may change before 1.0.
+Version 0.2.0, a draft. Terms may change before 1.0.
 
 ## Engine
 

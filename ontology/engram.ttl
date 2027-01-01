@@ -6,6 +6,7 @@
 @prefix dcterms: <http://purl.org/dc/terms/> .
 @prefix prov:    <http://www.w3.org/ns/prov#> .
 @prefix skos:    <http://www.w3.org/2004/02/skos/core#> .
+@prefix oa:      <http://www.w3.org/ns/oa#> .
 
 #################################################################
 # Ontology header
@@ -16,7 +17,7 @@ eng: a owl:Ontology ;
     dcterms:description "An open vocabulary for agent memory built on PROV-O and SKOS. It describes immutable raw events, engrams derived from them, consolidation and reconsolidation, memory strength, versioned concept schemes, concept split and merge mappings, retrieval-triggered lazy migration, feedback with trust levels, signed receipts, and evaluation-gated promotion."@en ;
     dcterms:creator "Jinwoo Jang" ;
     dcterms:license <https://creativecommons.org/licenses/by/4.0/> ;
-    owl:versionInfo "0.1.0" ;
+    owl:versionInfo "0.2.0" ;
     rdfs:comment "Namespace note: the namespace IRI is the planned GitHub Pages URL of this repository. It is not a registered persistent identifier. The namespace document is published there by GitHub Pages, with one anchor per term."@en .
 
 #################################################################
@@ -453,7 +454,7 @@ eng:triggerContext a owl:DatatypeProperty ;
 eng:content a owl:DatatypeProperty ;
     rdfs:label "content"@en ;
     rdfs:range xsd:string ;
-    rdfs:comment "The textual content of an engram or engram version, such as the rule it carries."@en .
+    rdfs:comment "The text carried by a record, such as an engram rule, a raw event's source text or the candidate text of a rejected claim."@en .
 
 eng:immutable a owl:DatatypeProperty ;
     rdfs:label "immutable"@en ;
@@ -650,3 +651,83 @@ eng:PromotionPath a owl:Class ; rdfs:label "Promotion path"@en ;
     rdfs:comment "The path used to evaluate a candidate for promotion."@en .
 eng:fastPath a eng:PromotionPath ; rdfs:label "fast path"@en ; rdfs:comment "For candidates that fit a concept already supported by established engrams."@en .
 eng:normalPath a eng:PromotionPath ; rdfs:label "normal path"@en ; rdfs:comment "For all other candidates."@en .
+
+#################################################################
+# Evidence grounding and rejected claims
+#################################################################
+
+eng:EvidenceSegment a owl:Class ;
+    rdfs:subClassOf prov:Entity, oa:SpecificResource ;
+    rdfs:label "Evidence segment"@en ;
+    rdfs:comment "A passage of a raw event supporting an engram or cited as the source of a rejected claim. It names its source with oa:hasSource and locates the passage with oa:hasSelector. It may also identify the raw event with prov:wasQuotedFrom."@en .
+
+eng:EvidenceCheck a owl:Class ;
+    rdfs:subClassOf prov:Activity ;
+    rdfs:label "Evidence check"@en ;
+    rdfs:comment "The activity of checking whether the quoted text of an evidence segment occurs in its source raw event's text."@en .
+
+eng:RejectedClaim a owl:Class ;
+    rdfs:subClassOf prov:Entity ;
+    owl:disjointWith eng:Engram ;
+    rdfs:label "Rejected claim"@en ;
+    rdfs:comment "A candidate memory or extracted fact that was not accepted. It is kept with its rejection reason and is never retrieved as memory."@en .
+
+eng:hasEvidenceSegment a owl:ObjectProperty ;
+    rdfs:domain eng:Engram ; rdfs:range eng:EvidenceSegment ;
+    rdfs:label "has evidence segment"@en ;
+    rdfs:comment "An evidence segment quoting a passage of a raw event that supports the engram."@en .
+
+eng:citedSegment a owl:ObjectProperty ;
+    rdfs:domain eng:RejectedClaim ; rdfs:range eng:EvidenceSegment ;
+    rdfs:label "cited segment"@en ;
+    rdfs:comment "The passage a rejected claim cited as its source, if any."@en .
+
+eng:checkedSegment a owl:ObjectProperty ;
+    rdfs:subPropertyOf prov:used ;
+    rdfs:domain eng:EvidenceCheck ; rdfs:range eng:EvidenceSegment ;
+    rdfs:label "checked segment"@en ;
+    rdfs:comment "The evidence segment examined by an evidence check."@en .
+
+eng:verificationStatus a owl:ObjectProperty ;
+    rdfs:domain eng:EvidenceSegment ; rdfs:range eng:VerificationStatus ;
+    rdfs:label "verification status"@en ;
+    rdfs:comment "The recorded outcome of comparing the segment's quote with the source text."@en .
+
+eng:rejectionReason a owl:ObjectProperty ;
+    rdfs:domain eng:RejectedClaim ; rdfs:range eng:RejectionReason ;
+    rdfs:label "rejection reason"@en ;
+    rdfs:comment "Why the claim was not accepted into memory."@en .
+
+eng:page a owl:DatatypeProperty ;
+    rdfs:domain eng:EvidenceSegment ; rdfs:range xsd:positiveInteger ;
+    rdfs:label "page"@en ;
+    rdfs:comment "The 1-based page of the source document where the segment is located."@en .
+
+eng:line a owl:DatatypeProperty ;
+    rdfs:domain eng:EvidenceSegment ; rdfs:range xsd:positiveInteger ;
+    rdfs:label "line"@en ;
+    rdfs:comment "The 1-based line of the source where the segment starts."@en .
+
+eng:VerificationStatus a owl:Class ; rdfs:label "Verification status"@en ;
+    rdfs:comment "The result of checking whether a quoted passage occurs in its source."@en .
+eng:verbatim a eng:VerificationStatus, owl:NamedIndividual ; rdfs:label "verbatim"@en ;
+    rdfs:comment "The quote occurs character for character in the source text."@en .
+eng:normalizedMatch a eng:VerificationStatus, owl:NamedIndividual ; rdfs:label "normalized match"@en ;
+    rdfs:comment "The quote occurs only after Unicode NFC normalization, case folding and whitespace collapsing."@en .
+eng:notFound a eng:VerificationStatus, owl:NamedIndividual ; rdfs:label "not found"@en ;
+    rdfs:comment "The quote was not found even after normalization."@en .
+eng:unchecked a eng:VerificationStatus, owl:NamedIndividual ; rdfs:label "unchecked"@en ;
+    rdfs:comment "No check has been recorded for this quote."@en .
+
+eng:RejectionReason a owl:Class ; rdfs:label "Rejection reason"@en ;
+    rdfs:comment "A reason a claim was not accepted into memory. Other reasons may be added."@en .
+eng:evidenceNotFound a eng:RejectionReason, owl:NamedIndividual ; rdfs:label "evidence not found"@en ;
+    rdfs:comment "The cited quote was not found in the source."@en .
+eng:sourceMissing a eng:RejectionReason, owl:NamedIndividual ; rdfs:label "source missing"@en ;
+    rdfs:comment "The cited source or passage is not available."@en .
+eng:schemaViolation a eng:RejectionReason, owl:NamedIndividual ; rdfs:label "schema violation"@en ;
+    rdfs:comment "The claim breaks a schema or vocabulary constraint."@en .
+eng:conflictingClaim a eng:RejectionReason, owl:NamedIndividual ; rdfs:label "conflicting claim"@en ;
+    rdfs:comment "The source supports incompatible claims."@en .
+eng:unresolvedReference a eng:RejectionReason, owl:NamedIndividual ; rdfs:label "unresolved reference"@en ;
+    rdfs:comment "The claim depends on a reference that could not be tied to a known entity."@en .

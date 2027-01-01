@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "engram-ontology-tools"
-version = "0.1.0"
-description = "Validation and SQLite-to-RDF export tools for the Engram Ontology"
+version = "0.2.0"
+description = "Validation, evidence checking and SQLite-to-RDF export for the Engram Ontology"
 readme = "tools/README.md"
 requires-python = ">=3.9"
 license = { text = "Apache-2.0" }
