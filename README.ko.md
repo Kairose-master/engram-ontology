@@ -45,7 +45,7 @@ https://kairose-master.github.io/engram-ontology/ns#
 | `ontology/engram.ttl` | 어휘 (OWL/RDFS) | CC BY 4.0 |
 | `shapes/engram.shacl.ttl` | SHACL 규칙 | CC BY 4.0 |
 | `examples/` | 합성 예제 (Turtle) | CC BY 4.0 |
-| `tools/` | 검증 CLI와 SQLite→RDF 내보내기 | Apache-2.0 |
+| `tools/` | SHACL 검증, 근거 대조, SQLite→RDF 내보내기 | Apache-2.0 |
 | `tests/` | pytest 시험 | Apache-2.0 |
 
 ## 용어
@@ -91,7 +91,7 @@ https://kairose-master.github.io/engram-ontology/ns#
 | `eng:status` | 객체 | `eng:candidate`, `eng:active`, `eng:archived` |
 | `eng:tenant` | 객체 | 소유 테넌트 |
 | `eng:triggerContext` | 데이터 (string) | 엔그램을 인출해야 하는 단서 |
-| `eng:content` | 데이터 (string) | 엔그램이나 엔그램 버전의 내용 |
+| `eng:content` | 데이터 (string) | 엔그램, 엔그램 버전, 거부된 주장 또는 원본 사건의 텍스트 |
 | `eng:immutable` | 데이터 (boolean) | 추가 전용 기록 표시 |
 | `eng:hasEvidence` | 객체 (`prov:wasDerivedFrom`의 하위 속성) | 엔그램의 근거가 되는 원본 사건 |
 | `eng:promotedBy` | 객체 | 엔그램을 승격한 평가 관문 |
@@ -137,6 +137,22 @@ https://kairose-master.github.io/engram-ontology/ns#
 | `eng:gateSubject`, `eng:usedEvaluation`, `eng:gateDecision`, `eng:promotionPath` | 평가 관문 내용 |
 | `eng:driftDetected`, `eng:checkedSubject` | 도출 검사 내용 |
 
+### 근거 구절과 거부된 주장
+
+| 용어 | 뜻 |
+|---|---|
+| `eng:EvidenceSegment` | 원본 사건에서 인용한 구절. `prov:Entity`이자 `oa:SpecificResource` |
+| `eng:EvidenceCheck` | 인용문을 원문과 대조하는 `prov:Activity` |
+| `eng:RejectedClaim` | 거부 사유와 함께 보존하는 `prov:Entity`. 기억으로 인출하지 않음 |
+| `eng:hasEvidenceSegment` | 엔그램을 뒷받침하는 근거 구절 |
+| `eng:citedSegment` | 거부된 주장이 인용한 구절(있는 경우) |
+| `eng:checkedSegment` | 근거 검사에서 대조한 구절 |
+| `eng:verificationStatus`, `eng:VerificationStatus` | `eng:verbatim`(원문 일치), `eng:normalizedMatch`(정규화 후 일치), `eng:notFound`(찾지 못함), `eng:unchecked`(미검사) |
+| `eng:rejectionReason`, `eng:RejectionReason` | `eng:evidenceNotFound`, `eng:sourceMissing`, `eng:schemaViolation`, `eng:conflictingClaim`, `eng:unresolvedReference` 또는 해당 클래스로 선언한 다른 사유 |
+| `eng:page`, `eng:line` | 원본의 페이지와 구절 시작 줄. 각각 1부터 세며 생략 가능 |
+
+[PROV-O](https://www.w3.org/TR/prov-o/)의 `prov:wasDerivedFrom`으로 엔그램을 원본 사건에 연결하고, `prov:wasQuotedFrom`으로 구절의 인용 출처를 기록할 수 있습니다. [웹 어노테이션 데이터 모델](https://www.w3.org/TR/annotation-model/)의 `oa:`(`http://www.w3.org/ns/oa#`)에서 `oa:hasSource`와 `oa:hasSelector`를 사용합니다. 인용 선택자는 `oa:exact`에 인용문을 담고 앞뒤 문맥을 `oa:prefix`와 `oa:suffix`로 덧붙일 수 있습니다. 위치 선택자는 유니코드 코드 포인트를 0부터 세며, `oa:start`는 포함하고 `oa:end`는 포함하지 않습니다. 인용문이 원문에 있다는 사실은 그 인용문이 주장을 뒷받침한다는 보장은 아닙니다.
+
 `ontology/engram.ttl` 의 모든 용어에는 `rdfs:comment` 가 있고, 시험이 이를 확인합니다.
 
 ## SHACL 규칙
@@ -152,6 +168,8 @@ https://kairose-master.github.io/engram-ontology/ns#
 - 신뢰하지 않는 피드백은 반영됨으로 표시되지 않는다.
 - 영수증은 서명되어 있고 발급자를 밝힌다.
 - 평가 관문은 같은 엔그램에 대해 통과한 평가를 사용했을 때만 승격한다.
+- 근거 구절은 원본 사건 하나와 인용 또는 위치 선택자를 가져야 한다. 엔그램에 구절은 필수가 아니지만, `eng:notFound`로 표시되거나 도출에 쓰이지 않은 사건의 구절을 연결할 수 없다.
+- 거부된 주장은 테넌트에 속하고 사유 하나와 주장 내용 또는 인용 구절을 가져야 하며, 엔그램으로도 분류될 수 없다.
 
 시간 흐름 속의 불변성은 RDF 스냅숏 하나로는 검사할 수 없습니다. 규칙은 명시적 표시를 요구하고, 수정·삭제를 거부하는 데이터베이스 트리거 등으로 추가 전용을 강제하는 일은 저장소가 맡습니다.
 
@@ -161,6 +179,7 @@ https://kairose-master.github.io/engram-ontology/ns#
 
 - [`examples/support-agent.ttl`](examples/support-agent.ttl): 일반적인 고객 지원 에이전트. 포착 시 라벨링(미분류 사건과 개념 후보 포함), 사건에서 도출한 엔그램, 평가 관문 승격, "refund request" 개념의 분할과 매핑, 인출 시 지연 이전(정상 이전 하나와 검토로 보낸 모호한 분할 하나), 이전 버전을 남기는 재공고화, 신뢰하지 않는 자료로 표시된 고객사 피드백과 서명 영수증을 보여 줍니다.
 - [`examples/coding-agent.ttl`](examples/coding-agent.ttl): 일반적인 코딩 에이전트. 두 개념을 요지 개념으로 병합, 구성원 엔그램을 가진 요지 엔그램, 예약 실행 지연 이전, 보관된 엔그램을 보여 줍니다.
+- [`examples/evidence-grounding.ttl`](examples/evidence-grounding.ttl): 원문 그대로 일치하는 근거와 정규화 후 일치하는 근거, 검사 기록, 사유와 함께 남긴 거부된 주장을 보여 줍니다. [SPARQL 질의](examples/queries/)로 인용과 거부된 주장을 조회하고 검토가 필요한 인용을 찾을 수 있습니다.
 
 ## 도구
 
@@ -169,6 +188,7 @@ https://kairose-master.github.io/engram-ontology/ns#
 ```bash
 pip install -e ".[test]"
 python -m engram_ontology validate examples/*.ttl
+python -m engram_ontology check-evidence examples/evidence-grounding.ttl
 python -m engram_ontology export path/to/store.db -o export.ttl
 python -m pytest -q
 ```
@@ -213,7 +233,7 @@ python -m pytest -q
 
 ## 상태
 
-0.1.0 초기 초안입니다. 1.0 전에 용어가 바뀔 수 있습니다.
+0.2.0 초안입니다. 1.0 전에 용어가 바뀔 수 있습니다.
 
 ## 엔진
 
