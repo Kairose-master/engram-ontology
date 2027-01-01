@@ -7,11 +7,12 @@
 @prefix skos:  <http://www.w3.org/2004/02/skos/core#> .
 @prefix owl:   <http://www.w3.org/2002/07/owl#> .
 @prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix oa:    <http://www.w3.org/ns/oa#> .
 
 <> a owl:Ontology ;
     dcterms:title "SHACL shapes for the Engram Ontology"@en ;
     dcterms:license <https://creativecommons.org/licenses/by/4.0/> ;
-    owl:versionInfo "0.1.0" .
+    owl:versionInfo "0.2.0" .
 
 # Raw events -----------------------------------------------------------
 # Immutability cannot be checked from a single RDF snapshot: SHACL sees one
@@ -67,6 +68,21 @@ eng:EngramShape a sh:NodeShape ;
     sh:property [ sh:path eng:lastRetrieved ; sh:maxCount 1 ; sh:datatype xsd:dateTime ] ;
     sh:property [ sh:path eng:reconsolidationWindowEnd ; sh:maxCount 1 ; sh:datatype xsd:dateTime ] ;
     sh:property [ sh:path eng:promotedBy ; sh:class eng:EvalGate ] ;
+    sh:property [
+        sh:path eng:hasEvidenceSegment ; sh:class eng:EvidenceSegment ;
+        sh:node [ sh:not [ sh:property [ sh:path eng:verificationStatus ; sh:hasValue eng:notFound ] ] ] ;
+        sh:message "If an engram cites a segment, it must be an evidence segment not marked eng:notFound." ;
+    ] ;
+    sh:sparql [
+        sh:message "An engram must be derived from the source raw event of each segment it cites." ;
+        sh:select """
+            SELECT $this ?value WHERE {
+                $this <https://kairose-master.github.io/engram-ontology/ns#hasEvidenceSegment> ?value .
+                ?value (<http://www.w3.org/ns/oa#hasSource>|<http://www.w3.org/ns/prov#wasQuotedFrom>) ?event .
+                FILTER NOT EXISTS { $this <http://www.w3.org/ns/prov#wasDerivedFrom> ?event }
+            }
+        """ ;
+    ] ;
     sh:sparql [
         sh:message "An active engram must record the evaluation gate that promoted it (eng:promotedBy)." ;
         sh:select """
@@ -83,6 +99,73 @@ eng:EngramShape a sh:NodeShape ;
 eng:EngramVersionShape a sh:NodeShape ;
     sh:targetClass eng:EngramVersion ;
     sh:property [ sh:path eng:versionOf ; sh:minCount 1 ; sh:class eng:Engram ] .
+
+# Evidence grounding ---------------------------------------------------
+
+eng:EvidenceSegmentShape a sh:NodeShape ;
+    sh:targetClass eng:EvidenceSegment ;
+    sh:property [
+        sh:path [ sh:alternativePath ( oa:hasSource prov:wasQuotedFrom ) ] ;
+        sh:minCount 1 ; sh:maxCount 1 ; sh:class eng:RawEvent ;
+        sh:message "An evidence segment must identify exactly one raw event as its source." ;
+    ] ;
+    sh:property [
+        sh:path oa:hasSelector ;
+        sh:qualifiedValueShape [ sh:or ( [ sh:class oa:TextQuoteSelector ] [ sh:class oa:TextPositionSelector ] ) ] ;
+        sh:qualifiedMinCount 1 ;
+        sh:message "An evidence segment must have at least one text quote or text position selector." ;
+    ] ;
+    sh:property [
+        sh:path oa:hasSelector ;
+        sh:or ( [ sh:not [ sh:class oa:TextQuoteSelector ] ] eng:EvidenceTextQuoteSelectorShape ) ;
+        sh:message "A text quote selector must have exactly one non-empty string (oa:exact)." ;
+    ] ;
+    sh:property [
+        sh:path oa:hasSelector ;
+        sh:or ( [ sh:not [ sh:class oa:TextPositionSelector ] ] eng:EvidenceTextPositionSelectorShape ) ;
+        sh:message "A text position selector must have one non-negative integer start and end, with start at or before end." ;
+    ] ;
+    sh:property [ sh:path eng:verificationStatus ; sh:maxCount 1 ;
+                  sh:in ( eng:verbatim eng:normalizedMatch eng:notFound eng:unchecked ) ] ;
+    sh:property [ sh:path eng:page ; sh:datatype xsd:positiveInteger ] ;
+    sh:property [ sh:path eng:line ; sh:datatype xsd:positiveInteger ] .
+
+eng:EvidenceTextQuoteSelectorShape a sh:NodeShape ;
+    sh:property [ sh:path oa:exact ; sh:minCount 1 ; sh:maxCount 1 ; sh:minLength 1 ;
+                  sh:or ( [ sh:datatype xsd:string ] [ sh:datatype rdf:langString ] ) ] .
+
+eng:EvidenceTextPositionSelectorShape a sh:NodeShape ;
+    sh:property [ sh:path oa:start ; sh:minCount 1 ; sh:maxCount 1 ;
+                  sh:node eng:EvidenceOffsetShape ; sh:lessThanOrEquals oa:end ] ;
+    sh:property [ sh:path oa:end ; sh:minCount 1 ; sh:maxCount 1 ; sh:node eng:EvidenceOffsetShape ] .
+
+eng:EvidenceOffsetShape a sh:NodeShape ;
+    sh:minInclusive 0 ;
+    sh:or ( [ sh:datatype xsd:integer ] [ sh:datatype xsd:nonNegativeInteger ]
+            [ sh:datatype xsd:positiveInteger ] [ sh:datatype xsd:nonPositiveInteger ]
+            [ sh:datatype xsd:long ] [ sh:datatype xsd:int ] [ sh:datatype xsd:short ] [ sh:datatype xsd:byte ]
+            [ sh:datatype xsd:unsignedLong ] [ sh:datatype xsd:unsignedInt ]
+            [ sh:datatype xsd:unsignedShort ] [ sh:datatype xsd:unsignedByte ] ) .
+
+eng:RejectedClaimShape a sh:NodeShape ;
+    sh:targetClass eng:RejectedClaim ;
+    sh:sparql [
+        sh:message "A rejected claim must not also be an engram." ;
+        sh:select """
+            SELECT $this WHERE {
+                $this a/<http://www.w3.org/2000/01/rdf-schema#subClassOf>*
+                    <https://kairose-master.github.io/engram-ontology/ns#Engram> .
+            }
+        """ ;
+    ] ;
+    sh:property [ sh:path eng:rejectionReason ; sh:minCount 1 ; sh:maxCount 1 ; sh:class eng:RejectionReason ;
+                  sh:message "A rejected claim must have exactly one rejection reason." ] ;
+    sh:property [ sh:path eng:tenant ; sh:minCount 1 ; sh:class eng:Tenant ;
+                  sh:message "A rejected claim must belong to a tenant." ] ;
+    sh:property [ sh:path eng:citedSegment ; sh:class eng:EvidenceSegment ] ;
+    sh:or ( [ sh:property [ sh:path eng:content ; sh:minCount 1 ] ]
+            [ sh:property [ sh:path eng:citedSegment ; sh:minCount 1 ] ] ) ;
+    sh:message "A rejected claim must have content or cite an evidence segment." .
 
 # Labels and bindings --------------------------------------------------
 
