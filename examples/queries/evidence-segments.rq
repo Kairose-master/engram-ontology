@@ -1,0 +1,16 @@
+PREFIX eng: <https://kairose-master.github.io/engram-ontology/ns#>
+PREFIX oa: <http://www.w3.org/ns/oa#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+
+SELECT DISTINCT ?engram ?segment ?quote ?source ?page ?line ?status WHERE {
+    ?engram eng:hasEvidenceSegment ?segment .
+    ?segment (oa:hasSource|prov:wasQuotedFrom) ?source .
+    OPTIONAL {
+        ?segment oa:hasSelector ?selector .
+        ?selector a oa:TextQuoteSelector ; oa:exact ?quote .
+    }
+    OPTIONAL { ?segment eng:page ?page }
+    OPTIONAL { ?segment eng:line ?line }
+    OPTIONAL { ?segment eng:verificationStatus ?status }
+}
+ORDER BY ?engram ?segment ?quote
